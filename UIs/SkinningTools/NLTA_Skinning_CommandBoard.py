@@ -1547,8 +1547,8 @@ class SkinningBoard(QtWidgets.QWidget):
         return bool(ensure())
 
     def dispatch(self, action_id, callback):
-        # Copy Proxy only captures its source selection, like the legacy tool.
-        if action_id == "proxy/proxy/Copy Proxy":
+        # Selection-based copy commands do not require Paint Skin context.
+        if action_id in ("proxy/proxy/Copy Proxy", "weight/switch/Copy Weight"):
             return callback()
 
         # Read joint/vertex/control selections BEFORE entering Paint Skin for
