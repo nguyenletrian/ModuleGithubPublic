@@ -138,12 +138,16 @@ def _migrate_groups(records):
     """Keep old execution order; wrap consecutive equally filtered modules."""
     result = []
     previous = None
-    for item in _ordered_groups(records):
+    migrated = False
+    ordered = _ordered_groups(records)
+    for item in ordered:
         if item["kind"] == "Note":
+            migrated = True
             item = dict(item, kind="Group", name="Group" if item["name"] == "Note" else item["name"],
                         enabled=True, group_id="", apply_files=[])
         names = item.get("apply_files") or []
         if item["kind"] != "Group" and names:
+            migrated = True
             if item.get("group_id"):
                 raise ValueError("Grouped module has an obsolete individual Apply Files filter.")
             if previous is None or previous["apply_files"] != names:
@@ -155,8 +159,9 @@ def _migrate_groups(records):
         else:
             previous = None
         result.append(item)
-    for index, item in enumerate(result, 1):
-        item["order"] = index * 10
+    if migrated or any(int(a["order"]) > int(b["order"]) for a, b in zip(result, result[1:])):
+        for index, item in enumerate(result, 1):
+            item["order"] = index * 10
     return result
 
 
@@ -845,9 +850,14 @@ def _run_card(identifier):
                 return []
             children = [child for child in _sorted_steps()
                         if child.get("group_id") == identifier and child.get("enabled")]
+            clip = context.get("animation_path_override") or context.get("animation_path")
+            if not clip and context.get("old_animations_mode") == "File":
+                clip = context.get("old_animations_path")
+            if not _applies_to_clip(item, clip):
+                _status("Skip group {}: {}".format(item["name"], _animation_filename(clip) or "No active animation file; load an animation first"))
+                return []
             plan = _validate_sequence(False, children)
-            return [_run_step(dict(child, apply_files=item.get("apply_files", [])), context)
-                    for child in plan]
+            return [_run_step(child, context) for child in plan]
         group = _get_step(item.get("group_id")) if item.get("group_id") else None
         if group:
             if not group.get("enabled"):
@@ -1142,7 +1152,7 @@ def _browse_path(field, kind):
 def _new_tool_button(text, tip, callback=None, arrow=None):
     button = QtWidgets.QToolButton()
     button.setToolTip(tip)
-    button.setFixedSize(48 if text == "Run" else 29, 28)
+    button.setFixedSize(64 if text == "Ungroup" else 48 if text == "Run" else 29, 28)
     button.setAutoRaise(True)
     if arrow is not None:
         button.setArrowType(arrow)
