@@ -52,9 +52,9 @@ STEP_FILES = (
     ("Script", "Retarget_Script.py"),
     ("PythonFile", "Retarget_PythonFile.py"),
     ("Save", "Retarget_Save.py"),
-    ("Note", "Retarget_Note.py"),
+    ("Group", "Retarget_Group.py"),
 )
-STEP_MAP = dict(STEP_FILES, Rotate="Retarget_Rotate.py")
+STEP_MAP = dict(STEP_FILES, Rotate="Retarget_Rotate.py", Note="Retarget_Note.py")
 # This identifier is accepted only while migrating older saved JSONs.
 LEGACY_STEP_MAP = dict(STEP_MAP, Reference="Retarget_Reference.py")
 
@@ -75,7 +75,7 @@ def _module(kind):
     # reusing an older step implementation after a repository update.
     exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
     required = ("LABEL", "DefaultSetting", "Fields")
-    if kind != "Note":
+    if kind not in ("Note", "Group"):
         required += ("Run",)
     missing = [name for name in required
                if not hasattr(module, name) or
@@ -97,12 +97,12 @@ def _new_step(kind, order):
         identifier = uuid.uuid4().hex
     return {"id": identifier, "kind": kind,
             "name": module.LABEL, "order": int(order), "enabled": kind != "Note",
-            "apply_files": [], "data": module.DefaultSetting()}
+            "group_id": "", "apply_files": [], "data": module.DefaultSetting()}
 
 
 def _default_steps():
     steps = [_new_step(kind, (index + 1) * 10)
-             for index, (kind, _) in enumerate(STEP_FILES) if kind != "Note"]
+             for index, (kind, _) in enumerate(STEP_FILES) if kind not in ("Note", "Group")]
     # Optional modules require an object/file or a later Bake stage.
     for step in steps:
         if step["kind"] in ("ScaleFromObjectDistance", "Bake", "CleanAnimation", "Clean", "PythonFile", "Transform",
@@ -111,10 +111,70 @@ def _default_steps():
     return steps
 
 
-def _sorted_steps():
-    return sorted(_STATE["steps"], key=lambda item: (
-        int(item["order"]), _STATE["steps"].index(item)))
+def _ordered_groups(records):
+    ordered = sorted(records, key=lambda item: int(item["order"]))
+    children = {}
+    groups = {item["id"] for item in ordered if item.get("kind") == "Group"}
+    for item in ordered:
+        group = item.get("group_id")
+        if group:
+            if item.get("kind") == "Group" or group not in groups:
+                raise ValueError("Invalid Retarget group membership: " + str(group))
+            children.setdefault(group, []).append(item)
+    result = []
+    for item in ordered:
+        if not item.get("group_id"):
+            result.append(item)
+            if item.get("kind") == "Group":
+                result.extend(children.get(item["id"], []))
+    return result
 
+
+def _sorted_steps():
+    return _ordered_groups(_STATE["steps"])
+
+
+def _migrate_groups(records):
+    """Keep old execution order; wrap consecutive equally filtered modules."""
+    result = []
+    previous = None
+    for item in _ordered_groups(records):
+        if item["kind"] == "Note":
+            item = dict(item, kind="Group", name="Group" if item["name"] == "Note" else item["name"],
+                        enabled=True, group_id="", apply_files=[])
+        names = item.get("apply_files") or []
+        if item["kind"] != "Group" and names:
+            if item.get("group_id"):
+                raise ValueError("Grouped module has an obsolete individual Apply Files filter.")
+            if previous is None or previous["apply_files"] != names:
+                previous = {"id": uuid.uuid4().hex, "kind": "Group",
+                            "name": "Animation Group", "enabled": True,
+                            "group_id": "", "apply_files": list(names), "data": {"text": ""}}
+                result.append(previous)
+            item = dict(item, group_id=previous["id"], apply_files=[])
+        else:
+            previous = None
+        result.append(item)
+    for index, item in enumerate(result, 1):
+        item["order"] = index * 10
+    return result
+
+
+def _execution_records(records):
+    """Flatten groups into transient execution metadata, never module JSON."""
+    groups = {item["id"]: item for item in records if item.get("kind") == "Group"}
+    result = []
+    for item in _ordered_groups(records):
+        if item["kind"] in ("Group", "Note") or not item.get("enabled"):
+            continue
+        group = groups.get(item.get("group_id"))
+        if group is not None:
+            if not group.get("enabled"):
+                continue
+            item = dict(item, apply_files=list(group.get("apply_files") or []))
+        result.append(item)
+    # The flattened order is authoritative even for manually edited profiles.
+    return [dict(item, order=(index + 1) * 10) for index, item in enumerate(result)]
 
 def _general_defaults():
     """Fields owned by the main Retarget form, not an execution module."""
@@ -296,10 +356,11 @@ def _validate_entries(records):
             "name": label,
             "order": int(item.get("order", (index + 1) * 10)),
             "enabled": kind != "Note" and bool(item.get("enabled", True)),
+            "group_id": str(item.get("group_id") or ""),
             "apply_files": _normalize_apply_files(item.get("apply_files")) if kind != "Note" else [],
             "data": defaults,
         })
-    return cleaned
+    return _migrate_groups(cleaned)
 
 
 def _legacy_v2_profile(profile):
@@ -460,6 +521,7 @@ def _read_manifest():
             "name": label,
             "order": order,
             "enabled": item["kind"] != "Note" and bool(item["enabled"]),
+            "group_id": str(item.get("group_id") or ""),
             "apply_files": _normalize_apply_files(item.get("apply_files")) if item["kind"] != "Note" else [],
         })
     return result
@@ -532,7 +594,8 @@ def _write_profile(snapshot=None, verify=None):
             "name": step["name"],
             "order": int(step["order"]),
             "enabled": bool(step["enabled"]),
-            "apply_files": list(step.get("apply_files") or []),
+            "group_id": str(step.get("group_id") or ""),
+            "apply_files": list(step.get("apply_files") or []) if step["kind"] == "Group" else [],
         })
         instance_payloads.append((file_path, {
             "version": 3, "id": step["id"], "kind": step["kind"],
@@ -672,6 +735,7 @@ def _read_profile():
                     "name": saved_record["name"],
                     "order": saved_record["order"],
                     "enabled": saved_record["enabled"],
+                    "group_id": entry.get("group_id", ""),
                     "apply_files": entry.get("apply_files", saved_record.get("apply_files", [])),
                     "data": saved_record["data"]}
         records.append(item)
@@ -774,8 +838,24 @@ def _run_card(identifier):
         # Explicit testing is allowed even when the batch Enabled flag is off.
         general = _general_from_form()
         _general_context(general, _STATE["context"])
+        context = _STATE["context"]
+        if item["kind"] == "Group":
+            if not item.get("enabled"):
+                _status("Skip muted group: " + item["name"])
+                return []
+            children = [child for child in _sorted_steps()
+                        if child.get("group_id") == identifier and child.get("enabled")]
+            plan = _validate_sequence(False, children)
+            return [_run_step(dict(child, apply_files=item.get("apply_files", [])), context)
+                    for child in plan]
+        group = _get_step(item.get("group_id")) if item.get("group_id") else None
+        if group:
+            if not group.get("enabled"):
+                _status("Skip muted group: " + group["name"])
+                return None
+            item = dict(item, apply_files=group.get("apply_files", []))
         _status("Testing module: " + item["name"])
-        return _run_step(item, _STATE["context"])
+        return _run_step(item, context)
     return _run_exclusive(work)
 
 
@@ -1137,7 +1217,7 @@ class RetargetDragHandle(QtWidgets.QLabel):
         self.setAlignment(QtCore.Qt.AlignCenter)
         self.setFixedSize(20, 28)
         self.setCursor(QtCore.Qt.OpenHandCursor)
-        self.setToolTip("Drag to reorder module")
+        self.setToolTip("Drag to reorder; drop onto a Group to join it")
 
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.LeftButton:
@@ -1197,19 +1277,39 @@ class RetargetCardContainer(QtWidgets.QWidget):
                 and source.parentWidget().parentWidget() is self
                 and source.identifier in UIs.get("cards", {}))
 
-    def _slot(self, y):
+    def _slot(self, y, x=0, identifier=None):
         layout = self.layout()
         cards = [layout.itemAt(i).widget() for i in range(layout.count())]
-        cards = [card for card in cards if isinstance(card, RetargetCard)]
-        for index, card in enumerate(cards):
-            if y < card.geometry().center().y():
-                return index, card.geometry().top() - 3
-        return len(cards), cards[-1].geometry().bottom() + 3 if cards else 1
+        cards = [card for card in cards if isinstance(card, RetargetCard) and not card.isHidden()]
+        steps = _sorted_steps()
+        source = _get_step(identifier) if identifier else None
+        group_drag = source is not None and source["kind"] == "Group"
+        for card in cards:
+            record = _get_step(card.identifier)
+            rect = card.geometry()
+            index = steps.index(record)
+            group = record.get("group_id") or ""
+            if rect.top() <= y <= rect.bottom() and not group_drag and record["kind"] == "Group":
+                # Middle of header/details means insert into this group.
+                if y >= rect.top() + 8 and y <= rect.bottom() - 5:
+                    end = index + 1
+                    while end < len(steps) and steps[end].get("group_id") == record["id"]:
+                        end += 1
+                    return end, rect.bottom() + 2, record["id"]
+            if y < rect.center().y():
+                if group and (group_drag or x < 28):
+                    owner = _get_step(group)
+                    return steps.index(owner), rect.top() - 3, ""
+                return index, rect.top() - 3, group
+            if y <= rect.bottom() and group and x >= 28 and not group_drag:
+                return index + 1, rect.bottom() + 3, group
+        return len(steps), cards[-1].geometry().bottom() + 3 if cards else 1, ""
 
-    def _show_indicator(self, y):
-        _, line_y = self._slot(y)
-        self.indicator.setGeometry(2, max(0, min(line_y, self.height() - 3)),
-                                   max(1, self.width() - 4), 3)
+    def _show_indicator(self, y, x=0, identifier=None):
+        _, line_y, group = self._slot(y, x, identifier)
+        left = 28 if group else 2
+        self.indicator.setGeometry(left, max(0, min(line_y, self.height() - 3)),
+                                   max(1, self.width() - left - 2), 3)
         self.indicator.raise_()
         self.indicator.show()
 
@@ -1217,9 +1317,8 @@ class RetargetCardContainer(QtWidgets.QWidget):
         self.scroll_timer.stop()
         self.indicator.hide()
 
-    def _event_y(self, event):
-        return (event.position().toPoint().y() if hasattr(event, "position")
-                else event.pos().y())
+    def _event_pos(self, event):
+        return event.position().toPoint() if hasattr(event, "position") else event.pos()
 
     def _auto_scroll(self):
         viewport = self.scroll_area.viewport()
@@ -1234,13 +1333,16 @@ class RetargetCardContainer(QtWidgets.QWidget):
             bar.setValue(bar.value() + 18)
         else:
             return
-        self._show_indicator(self.mapFromGlobal(QtGui.QCursor.pos()).y())
+        pos = self.mapFromGlobal(QtGui.QCursor.pos())
+        self._show_indicator(pos.y(), pos.x(), self.drag_id)
 
     def dragEnterEvent(self, event):
         if self._accept_source(event):
             event.setDropAction(QtCore.Qt.MoveAction)
             event.accept()
-            self._show_indicator(self._event_y(event))
+            self.drag_id = event.source().identifier
+            pos = self._event_pos(event)
+            self._show_indicator(pos.y(), pos.x(), self.drag_id)
             self.scroll_timer.start()
         else:
             event.ignore()
@@ -1249,7 +1351,9 @@ class RetargetCardContainer(QtWidgets.QWidget):
         if self._accept_source(event):
             event.setDropAction(QtCore.Qt.MoveAction)
             event.accept()
-            self._show_indicator(self._event_y(event))
+            self.drag_id = event.source().identifier
+            pos = self._event_pos(event)
+            self._show_indicator(pos.y(), pos.x(), self.drag_id)
         else:
             event.ignore()
 
@@ -1263,11 +1367,12 @@ class RetargetCardContainer(QtWidgets.QWidget):
         if not accepted:
             event.ignore()
             return
-        slot, _ = self._slot(self._event_y(event))
         identifier = event.source().identifier
+        pos = self._event_pos(event)
+        slot, _, group = self._slot(pos.y(), pos.x(), identifier)
         event.setDropAction(QtCore.Qt.MoveAction)
         event.accept()
-        _safe(lambda: _drop_step(identifier, slot))
+        _safe(lambda: _drop_step(identifier, slot, group))
 
 
 class RetargetCard(QtWidgets.QFrame):
@@ -1287,6 +1392,8 @@ class RetargetCard(QtWidgets.QFrame):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(5, 5, 5, 6)
         layout.setSpacing(3)
+        if self.kind == "Group":
+            self.setStyleSheet("QFrame#RetargetCard_" + self.identifier + " { border: 1px solid #708ca8; border-radius: 3px; }")
 
         header = QtWidgets.QHBoxLayout()
         header.setSpacing(2)
@@ -1337,7 +1444,8 @@ class RetargetCard(QtWidgets.QFrame):
             header.addWidget(_new_tool_button(
                 "Run", "Test only this module using current form values",
                 lambda: _run_card(self.identifier)))
-        header.addWidget(_new_tool_button("X", "Delete this module",
+        header.addWidget(_new_tool_button("Ungroup" if self.kind == "Group" else "X",
+                                          "Remove group and keep children" if self.kind == "Group" else "Delete this module",
                                           lambda: _delete_step(self.identifier)))
         layout.addLayout(header)
 
@@ -1347,14 +1455,14 @@ class RetargetCard(QtWidgets.QFrame):
         detail.setSpacing(6)
         self.name = None
         if self.kind not in ("Note", "MatchTransform", "MatchRotate", "CreateJoint", "PoleVector", "Connect", "Constraint", "Bake", "Clean", "CleanAnimation"):
-            name_label = QtWidgets.QLabel("Module Name")
+            name_label = QtWidgets.QLabel("Group Name" if self.kind == "Group" else "Module Name")
             detail.addWidget(name_label)
             self.name = QtWidgets.QLineEdit(record["name"])
             detail.addWidget(self.name)
             self.name.textChanged.connect(_queue_save)
 
         self.apply_files = None
-        if self.kind != "Note":
+        if self.kind == "Group":
             filter_row = QtWidgets.QHBoxLayout()
             filter_row.setSpacing(4)
             label = QtWidgets.QLabel("Apply Files")
@@ -1374,6 +1482,8 @@ class RetargetCard(QtWidgets.QFrame):
             filter_row.addWidget(pick_files)
             detail.addLayout(filter_row)
 
+        if self.kind == "Group":
+            detail.addWidget(QtWidgets.QLabel("Note"))
         fields = list(_module(self.kind).Fields())
         left_title, left, right_title, right, shared = (
             _module_field_columns(self.kind, fields))
@@ -1427,7 +1537,7 @@ class RetargetCard(QtWidgets.QFrame):
 
     def refresh_title(self, record):
         # The visible name stays unchanged. The unique instance ID is in the tooltip.
-        self.title.setText(record["name"])
+        self.title.setText(("Group: " if self.kind == "Group" else "") + record["name"])
         self.title.setToolTip("{}\nID: {}".format(record["name"], record["id"]))
         self.title.setEnabled(self.kind == "Note" or record.get("enabled", True))
 
@@ -1436,6 +1546,8 @@ class RetargetCard(QtWidgets.QFrame):
         self.expand.setArrowType(QtCore.Qt.DownArrow if expanded
                                  else QtCore.Qt.RightArrow)
         _STATE.setdefault("expanded", {})[self.identifier] = bool(expanded)
+        if self.kind == "Group" and not UIs.get("building"):
+            _refresh_group_cards()
 
     def _add_field(self, parent, label, key, kind, value, options):
         if kind == "note":
@@ -2667,6 +2779,7 @@ class RetargetCard(QtWidgets.QFrame):
                       "mirror": bool(values.get("mirror", True))}
         return {"name": name, "order": self.order.value(),
                 "enabled": self.enabled.isChecked() if self.enabled is not None else False,
+                "group_id": record.get("group_id", ""),
                 "apply_files": _normalize_apply_files(self.apply_files.toPlainText()) if self.apply_files is not None else [],
                 "data": values}
 
@@ -2810,6 +2923,7 @@ def _rebuild_cards(focus=None):
         area.addStretch(1)
     finally:
         UIs["building"] = False
+    _refresh_group_cards()
 
 
 def _collect_card_orders():
@@ -2821,8 +2935,24 @@ def _collect_card_orders():
             record["order"] = card.order.value()
 
 
+def _refresh_group_cards():
+    cards = UIs.get("cards", {})
+    steps = _sorted_steps()
+    for record in steps:
+        card = cards.get(record["id"])
+        if card is None:
+            continue
+        group = record.get("group_id") or ""
+        card.setContentsMargins(20 if group else 0, 0, 0, 0)
+        card.setVisible(not group or _STATE.get("expanded", {}).get(group, False))
+        siblings = [item for item in steps if (item.get("group_id") or "") == group]
+        index = siblings.index(record)
+        card.up.setEnabled(index > 0)
+        card.down.setEnabled(index < len(siblings) - 1)
+
+
 def _sync_card_order():
-    """Reorder existing widgets without rebuilding their detail editors."""
+    """Move existing cards and keep their unsaved widgets intact."""
     area = UIs.get("cards_layout")
     if area is None:
         return
@@ -2840,6 +2970,7 @@ def _sync_card_order():
                 if area.indexOf(card) >= 0:
                     area.removeWidget(card)
                 area.insertWidget(index, card)
+            record["order"] = (index + 1) * 10
             blocked = card.order.blockSignals(True)
             try:
                 card.order.setValue(record["order"])
@@ -2847,6 +2978,13 @@ def _sync_card_order():
                 card.order.blockSignals(blocked)
             card.up.setEnabled(index > 0)
             card.down.setEnabled(index < len(steps) - 1)
+        if any(record.get("kind") == "Group" for record in steps):
+            _refresh_group_cards()
+        else:
+            for card in cards.values():
+                if hasattr(card, "setContentsMargins"):
+                    card.setContentsMargins(0, 0, 0, 0)
+                    card.show()
     finally:
         container.setUpdatesEnabled(updates)
         UIs["building"] = was_building
@@ -2857,39 +2995,65 @@ def _move_step(identifier, direction):
         _collect_card_orders()
         steps = _sorted_steps()
         record = _get_step(identifier)
-        index = steps.index(record)
+        group = record.get("group_id") or ""
+        siblings = [item for item in steps if (item.get("group_id") or "") == group]
+        index = siblings.index(record)
         target = index + int(direction)
-        if target < 0 or target >= len(steps):
+        if target < 0 or target >= len(siblings):
             return
-        steps[index], steps[target] = steps[target], steps[index]
-        for number, item in enumerate(steps, 1):
-            item["order"] = number * 10
-        _STATE["dirty"] = True
-        _sync_card_order()
-        _status("Module order changed. Click Save to keep it.")
+        other = siblings[target]
+        slot = steps.index(other)
+        if direction > 0:
+            slot += 1
+            while slot < len(steps) and steps[slot].get("group_id") == other["id"]:
+                slot += 1
+        _drop_step(identifier, slot, group)
     return _safe(work)
 
 
-def _drop_step(identifier, slot):
-    """Move a card to an insertion boundary in the current visual order."""
+def _drop_step(identifier, slot, group_id=None):
+    """Move an entire group block, or one module between sibling lists."""
     _collect_card_orders()
     steps = _sorted_steps()
     record = _get_step(identifier)
     if record is None:
         return
-    old_index = steps.index(record)
+    old_group = record.get("group_id") or ""
+    group = old_group if group_id is None else group_id
+    if record.get("kind") == "Group":
+        group = ""
+    if group:
+        owner = _get_step(group)
+        if owner is None or owner.get("kind") != "Group":
+            return
+    moving = [record] + [item for item in steps if item.get("group_id") == identifier]
     slot = max(0, min(int(slot), len(steps)))
-    target = slot - (1 if slot > old_index else 0)
-    if target == old_index:
+    target = slot - sum(item in moving for item in steps[:slot])
+    rest = [item for item in steps if item not in moving]
+    if group:
+        first = rest.index(_get_step(group)) + 1
+        last = first
+        while last < len(rest) and rest[last].get("group_id") == group:
+            last += 1
+        target = max(first, min(target, last))
+    elif target < len(rest) and rest[target].get("group_id"):
+        # A root card never splits a group block.
+        owner = _get_step(rest[target]["group_id"])
+        target = rest.index(owner)
+    new_order = rest[:target] + moving + rest[target:]
+    if new_order == steps and old_group == group:
         return
-    steps.pop(old_index)
-    steps.insert(target, record)
-    for number, item in enumerate(steps, 1):
+    record["group_id"] = group
+    if group:
+        _STATE.setdefault("expanded", {})[group] = True
+        card = UIs.get("cards", {}).get(group)
+        if card is not None:
+            card.expand.setChecked(True)
+    for number, item in enumerate(new_order, 1):
         item["order"] = number * 10
     _STATE["dirty"] = True
     _sync_card_order()
-    _status("Module order changed. Click Save to keep it.")
-
+    _status("Module/group moved. Click Save to keep it.")
 
 def _apply_manual_order():
     if UIs.get("building"):
@@ -2906,6 +3070,10 @@ def _delete_step(identifier):
         if step is None:
             return
         _save_editor(write=False)
+        if step["kind"] == "Group":
+            for child in _STATE["steps"]:
+                if child.get("group_id") == identifier:
+                    child["group_id"] = ""
         _STATE["steps"].remove(step)
         _STATE.get("expanded", {}).pop(identifier, None)
         if _default_path():
@@ -2952,6 +3120,17 @@ def _add_step(*args):
     return _safe(work)
 
 
+def _add_group(*args):
+    def work():
+        _collect_card_orders()
+        record = _new_step("Group", max((s["order"] for s in _STATE["steps"]), default=0) + 10)
+        _STATE["steps"].append(record)
+        _STATE["dirty"] = True
+        _append_card(record)
+        _status("Added Group. Drag modules onto its header; drag left to move them out.")
+    return _safe(work)
+
+
 def _reload_current_scene(*args):
     """Force-open the current scene file, discarding unsaved scene edits."""
     def work():
@@ -2985,7 +3164,7 @@ def _load_all(*args):
             _STATE.update({"steps": loaded, "path": _default_path(),
                            "context": {}, "selected_id": None,
                            "dirty": False,
-                           "expanded": {step["id"]: step["kind"] == "Note"
+                           "expanded": {step["id"]: step["kind"] == "Group"
                                         for step in loaded}})
             _set_general_form()
             _rebuild_cards()
@@ -3050,7 +3229,8 @@ def _verify_saved_profile(path, snapshot):
     expected_manifest = [
         {"id": item["id"], "kind": item["kind"],
          "name": item["name"], "order": int(item["order"]),
-         "enabled": bool(item["enabled"]), "apply_files": list(item.get("apply_files") or [])}
+         "enabled": bool(item["enabled"]), "group_id": str(item.get("group_id") or ""),
+         "apply_files": list(item.get("apply_files") or []) if item["kind"] == "Group" else []}
         for item in steps
     ]
     expected_expanded = {
@@ -3102,7 +3282,7 @@ def _validate_sequence(batch, records=None, clip=None):
     """Validate the execution sequence sorted by each module's saved order."""
     ordered = (_sorted_steps() if records is None else
                sorted(records, key=lambda item: int(item["order"])))
-    steps = [step for step in ordered if step.get("enabled") and step["kind"] != "Note"
+    steps = [step for step in ordered if step.get("enabled") and step["kind"] not in ("Note", "Group")
              and (clip is None or _applies_to_clip(step, clip))]
     seen = set()
     for item in steps:
@@ -3130,15 +3310,14 @@ def _saved_execution_steps(batch):
         raise ValueError(
             "No saved RetargetData for this scene. Click Save on the "
             "Retarget form before running.")
-    steps = sorted((item for item in manifest if item.get("enabled") and item["kind"] != "Note"),
-                   key=lambda item: int(item["order"]))
+    steps = _execution_records(manifest)
     _status("Retarget.json candidate run order: " + " -> ".join(
         "{}({})".format(item["kind"], item["order"]) for item in steps))
     return steps
 
 
 def _run_step(item, context):
-    if item["kind"] == "Note":
+    if item["kind"] in ("Note", "Group"):
         return None
     if item.get("apply_files"):
         clip = context.get("animation_path_override") or context.get("animation_path")
@@ -3434,7 +3613,7 @@ def CreateUI(data):
     loaded = _read_profile()
     _STATE["steps"] = loaded if loaded is not None else _default_steps()
     _STATE["expanded"] = {
-        step["id"]: step["kind"] == "Note" for step in _STATE["steps"]
+        step["id"]: step["kind"] == "Group" for step in _STATE["steps"]
     }
 
     parent = data["parent"]
@@ -3468,12 +3647,16 @@ def CreateUI(data):
     picker_row = QtWidgets.QHBoxLayout()
     UIs["step_type"] = QtWidgets.QComboBox()
     for kind, filename in STEP_FILES:
-        UIs["step_type"].addItem(_module(kind).LABEL, kind)
+        if kind != "Group":
+            UIs["step_type"].addItem(_module(kind).LABEL, kind)
     # The display name is descriptive; Add uses the stable kind ID.
     picker_row.addWidget(UIs["step_type"], 1)
     add = QtWidgets.QPushButton("+ Add Module")
     add.clicked.connect(_add_step)
     picker_row.addWidget(add)
+    group_button = QtWidgets.QPushButton("+ Add Group")
+    group_button.clicked.connect(_add_group)
+    picker_row.addWidget(group_button)
     module_column.addLayout(picker_row)
 
     area = QtWidgets.QScrollArea()
