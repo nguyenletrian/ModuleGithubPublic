@@ -1459,6 +1459,15 @@ class RetargetCard(QtWidgets.QFrame):
                                           lambda: _delete_step(self.identifier)))
         layout.addLayout(header)
 
+        if self.kind == "Group":
+            # Keep the stage note visible even when the group is collapsed.
+            note_row = QtWidgets.QHBoxLayout()
+            note_row.setSpacing(4)
+            note_row.addWidget(QtWidgets.QLabel("Note"))
+            self._add_field(note_row, "", "text", "note", record["data"].get("text"), ())
+            note_row.setStretch(1, 1)
+            layout.addLayout(note_row)
+
         self.details = QtWidgets.QWidget(self)
         detail = QtWidgets.QVBoxLayout(self.details)
         detail.setContentsMargins(7, 5, 5, 3)
@@ -1492,9 +1501,7 @@ class RetargetCard(QtWidgets.QFrame):
             filter_row.addWidget(pick_files)
             detail.addLayout(filter_row)
 
-        if self.kind == "Group":
-            detail.addWidget(QtWidgets.QLabel("Note"))
-        fields = list(_module(self.kind).Fields())
+        fields = [] if self.kind == "Group" else list(_module(self.kind).Fields())
         left_title, left, right_title, right, shared = (
             _module_field_columns(self.kind, fields))
         if left or right:
