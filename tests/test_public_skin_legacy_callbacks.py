@@ -707,7 +707,7 @@ class LegacyButtonContractTests(unittest.TestCase):
 
 
 class PaintContextDispatchTests(unittest.TestCase):
-    """Skinning commands return to Artisan except selection-only Copy Proxy."""
+    """Skinning commands return to Artisan except selection-based copy commands."""
 
     def load_dispatch(self, start_context):
         tree = ast.parse(BOARD.read_text(encoding="utf-8"))
@@ -801,16 +801,17 @@ class PaintContextDispatchTests(unittest.TestCase):
                 self.assertIn("activate_paint_quiet", board.events)
                 self.assertEqual(maya.context, "artAttrSkinContext")
 
-    def test_copy_proxy_only_captures_source_without_entering_paint(self):
-        for context in ("selectSuperContext", "moveSuperContext", "artAttrSkinContext"):
-            with self.subTest(context=context):
-                dispatch, maya = self.load_dispatch(context)
-                board = self.make_board(maya)
-                result = dispatch(board, "proxy/proxy/Copy Proxy",
-                                  lambda: board.events.append("callback") or "copied")
-                self.assertEqual(result, "copied")
-                self.assertEqual(board.events, ["callback"])
-                self.assertEqual(maya.context, context)
+    def test_selection_copy_commands_do_not_enter_paint(self):
+        for action in ("proxy/proxy/Copy Proxy", "weight/switch/Copy Weight"):
+            for context in ("selectSuperContext", "moveSuperContext", "artAttrSkinContext"):
+                with self.subTest(action=action, context=context):
+                    dispatch, maya = self.load_dispatch(context)
+                    board = self.make_board(maya)
+                    result = dispatch(board, action,
+                                      lambda: board.events.append("callback") or "copied")
+                    self.assertEqual(result, "copied")
+                    self.assertEqual(board.events, ["callback"])
+                    self.assertEqual(maya.context, context)
 
     def test_failed_pre_activation_never_runs_weight_operation(self):
         dispatch, maya = self.load_dispatch("selectSuperContext")
