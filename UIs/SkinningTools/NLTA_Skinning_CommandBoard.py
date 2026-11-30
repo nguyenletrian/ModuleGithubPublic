@@ -82,14 +82,14 @@ def command_catalog(tools, distance_ui):
              "Add brush Value +{} · Opacity 1".format(amount), ""),
         ))
     brush_helper_commands = [
-        ("S Joint", s.switchJoint,
-         "Switch Joint: advance to the next unlocked influence", ""),
-        ("Smooth", partial(b.smooth, "solid"), "Smooth painted weights", "primary"),
-        ("Flood", b.flood, "Flood with current brush value", ""),
         ("S Brush", b.SwitchBrush,
          "Switch Brush: reverse the Paint Skin brush value", ""),
         ("Pick Value", b.pickValue, "Sample a skin weight", ""),
         ("Copy Weight", b.CopyWeight, "Copy skin weight", ""),
+        ("S Joint", s.switchJoint,
+         "Switch Joint: advance to the next unlocked influence", ""),
+        ("Smooth", partial(b.smooth, "solid"), "Smooth painted weights", "primary"),
+        ("Flood", b.flood, "Flood with current brush value", ""),
     ]
 
     animation_groups = []
