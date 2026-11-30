@@ -67,6 +67,8 @@ class FakeCmds:
             return [node + "Shape"] if node == MESH else []
         if kwargs.get("parent"):
             return [self.parent_by_node[node]] if node in self.parent_by_node else []
+        if kwargs.get("children"):
+            return [child for child, parent in self.parent_by_node.items() if parent == node]
         if kwargs.get("allDescendents"):
             return []
         return []
@@ -157,6 +159,8 @@ class FakeCmds:
         self.warnings.append(text)
 
     def delete(self, node):
+        for child in list(self.listRelatives(node, children=True)):
+            self.delete(child)
         if node in self.constraints:
             del self.constraints[node]
         self.type_by_node.pop(node, None)
@@ -204,7 +208,9 @@ class AnimationControlTests(unittest.TestCase):
         self.assertEqual(len(self.cmds.constraints), 2)
         self.assertTrue(all(x[0] == "orientConstraint"
                             for x in self.cmds.constraints.values()))
-        self.assertEqual(self.cmds.parent_by_node[drivers[1]], ROOT)
+        space = self.cmds.parent_by_node[drivers[1]]
+        self.assertEqual(self.cmds.parent_by_node[space], ROOT)
+        self.assertIn(space + ".NLTA_TestAnimSpace", self.cmds.attrs)
         self.assertEqual(self.cmds.playback["min"], 0.0)
         self.assertEqual(self.cmds.playback["max"], 917.0)
         first = set(self.cmds.key_values[(drivers[0], "rx")])
@@ -218,8 +224,10 @@ class AnimationControlTests(unittest.TestCase):
         drivers = self.create(space="world", kind="translate", serial=False)
         self.assertEqual(len(drivers), 2)
         self.assertEqual(self.cmds.playback["max"], 467.0)
-        self.assertEqual([self.cmds.parent_by_node[d] for d in drivers],
+        spaces = [self.cmds.parent_by_node[d] for d in drivers]
+        self.assertEqual([self.cmds.parent_by_node[g] for g in spaces],
                          [None, None])
+        self.assertEqual([call[0] for call in self.cmds.match_calls], spaces)
         self.assertTrue(all(x[0] == "pointConstraint"
                             for x in self.cmds.constraints.values()))
         self.assertTrue(all(k[2] == {"position": True}
@@ -230,6 +238,29 @@ class AnimationControlTests(unittest.TestCase):
         self.assertEqual(a[77.0], -6.0)
         self.assertEqual(a[137.0], 6.0)
         self.assertEqual(b[77.0], -6.0)
+
+    def test_local_and_world_rotation_key_only_zeroed_child(self):
+        self.cmds.selected = [ARM]
+        self.cmds.attrs[ARM + ".rx"] = 35.0
+        self.cmds.attrs[ARM + ".ry"] = 28.0
+        for mode in ("local", "world"):
+            with self.subTest(mode=mode):
+                self.cmds.match_calls.clear()
+                driver = self.create(space=mode)[0]
+                group = self.cmds.parent_by_node[driver]
+                self.assertEqual(self.cmds.parent_by_node[group],
+                                 ROOT if mode == "local" else None)
+                expected = {"position": True}
+                if mode == "local":
+                    expected["rotation"] = True
+                self.assertEqual(self.cmds.match_calls, [(group, ARM, expected)])
+                self.assertEqual(self.cmds.key_values[(driver, "rx")][77.0], -90)
+                self.assertFalse(any(node == group for node, attr in self.cmds.key_values))
+                self.logic["deleteSenceKeyframe"]()
+                self.assertNotIn(group, self.cmds.type_by_node)
+                self.assertNotIn(driver, self.cmds.type_by_node)
+                self.assertEqual(self.cmds.attrs[ARM + ".rx"], 35.0)
+                self.assertIn(ROOT, self.cmds.type_by_node)
 
     def test_exact_legacy_xyz_key_frames_at_zero_and_return_to_frame_zero(self):
         self.cmds.currentTime(0)
@@ -340,6 +371,7 @@ class AnimationControlTests(unittest.TestCase):
         second = self.create()[0]
         self.assertNotEqual(first, second)
         self.assertIn(first, self.cmds.deleted)
+        self.assertEqual(len([name for name in self.cmds.type_by_node if name + ".NLTA_TestAnimSpace" in self.cmds.attrs]), 1)
         self.assertEqual(len(self.cmds.constraints), 1)
         self.assertEqual(len(self.logic["_test_drivers"]()), 1)
 
