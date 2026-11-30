@@ -1547,9 +1547,11 @@ class SkinningBoard(QtWidgets.QWidget):
         return bool(ensure())
 
     def dispatch(self, action_id, callback):
-        # Selection-based copy/paste commands do not require Paint Skin context.
+        # Selection and file operations must not activate Paint Skin.
         if action_id in ("proxy/proxy/Copy Proxy", "proxy/proxy/Paste Proxy",
-                         "weight/switch/Copy Weight"):
+                         "weight/switch/Copy Weight", "skin/bind/Copy Skin",
+                         "files/io/Import Skin", "files/io/Import Existing",
+                         "files/io/Import Folder", "files/io/Quick Import"):
             return callback()
 
         # Read joint/vertex/control selections BEFORE entering Paint Skin for
