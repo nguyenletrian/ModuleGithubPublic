@@ -677,12 +677,13 @@ def bindSkin(*arr):
 
     
 def copyJointBind(*arr):
-    currentSelection = cmds.ls(selection=True, long=True) or []
+    currentSelection = cmds.ls(orderedSelection=True, long=True) or []
     if len(currentSelection) < 2:
         cmds.warning("Select source mesh first, then destination mesh(es).")
         return False
 
     meshes = []
+    meshShapes = []
     for node in currentSelection:
         if cmds.nodeType(node) == "mesh":
             node = (cmds.listRelatives(node, parent=True, fullPath=True) or [node])[0]
@@ -691,15 +692,22 @@ def copyJointBind(*arr):
             cmds.warning("Select distinct mesh transforms with one visible mesh shape.")
             return False
         meshes.append(node)
+        meshShapes.append(shapes[0])
     sourceMesh, targetMesh = meshes[0], meshes[1:]
-    skins = cmds.ls(cmds.listHistory(sourceMesh, pruneDagObjects=True) or [], type="skinCluster") or []
+    skins = cmds.ls(cmds.listHistory(meshShapes[0], pruneDagObjects=True) or [], type="skinCluster") or []
     if len(skins) != 1:
         cmds.warning("Source mesh must have one skinCluster.")
         return False
     skinCluster = skins[0]
-    bindJoint = cmds.skinCluster(skinCluster, query=True, influence=True) or []
-    bindJoint = cmds.ls(bindJoint, long=True) or []
-    if not bindJoint or any(cmds.nodeType(joint) != "joint" for joint in bindJoint):
+    influences = cmds.skinCluster(skinCluster, query=True, influence=True) or []
+    bindJoint = []
+    for influence in influences:
+        matches = cmds.ls(influence, long=True, type="joint") or []
+        if len(matches) != 1:
+            cmds.warning("Missing, ambiguous or non-joint source influence: " + influence)
+            return False
+        bindJoint.append(matches[0])
+    if not bindJoint:
         cmds.warning("Source skin must have joint influences.")
         return False
 
