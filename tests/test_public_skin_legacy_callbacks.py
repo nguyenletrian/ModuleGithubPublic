@@ -802,7 +802,8 @@ class PaintContextDispatchTests(unittest.TestCase):
                 self.assertEqual(maya.context, "artAttrSkinContext")
 
     def test_selection_copy_commands_do_not_enter_paint(self):
-        for action in ("proxy/proxy/Copy Proxy", "weight/switch/Copy Weight"):
+        for action in ("proxy/proxy/Copy Proxy", "proxy/proxy/Paste Proxy",
+                       "weight/switch/Copy Weight"):
             for context in ("selectSuperContext", "moveSuperContext", "artAttrSkinContext"):
                 with self.subTest(action=action, context=context):
                     dispatch, maya = self.load_dispatch(context)
