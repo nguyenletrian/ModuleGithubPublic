@@ -15,6 +15,8 @@ def scope(*names, **dependencies):
     functions = {node.name: node for node in tree.body
                  if isinstance(node, ast.FunctionDef)}
     env = dict(dependencies)
+    if "_sorted_steps" in names and "_ordered_groups" not in names:
+        names += ("_ordered_groups",)
     module = ast.Module(body=[functions[name] for name in names],
                         type_ignores=[])
     exec(compile(module, str(UI), "exec"), env)
@@ -238,6 +240,76 @@ class ModuleInstanceTests(unittest.TestCase):
         calls.clear()
         self.assertEqual(env["_process_clip"]({}, "Walk.fbx", steps), "walk.ma")
         self.assertEqual(calls, ["auto_root", "Rotate", "Bake", "Save"])
+
+
+    def test_group_migration_preserves_filters_notes_and_execution_order(self):
+        env = scope("_ordered_groups", "_migrate_groups", "_execution_records", uuid=uuid)
+        rows = [
+            {"id": "a", "kind": "Constraint", "name": "A", "order": 10, "enabled": True, "apply_files": ["Walk"], "data": {"pairs": [1]}},
+            {"id": "b", "kind": "Bake", "name": "B", "order": 20, "enabled": True, "apply_files": ["Walk"], "data": {}},
+            {"id": "n", "kind": "Note", "name": "Note", "order": 30, "enabled": False, "data": {"text": "Stage note"}},
+            {"id": "c", "kind": "Script", "name": "C", "order": 40, "enabled": True, "data": {}},
+            {"id": "d", "kind": "Save", "name": "D", "order": 50, "enabled": True, "apply_files": ["Walk"], "data": {}},
+        ]
+        migrated = env["_migrate_groups"](rows)
+        by_id = {item["id"]: item for item in migrated}
+        self.assertEqual([item["kind"] for item in migrated],
+                         ["Group", "Constraint", "Bake", "Group", "Script", "Group", "Save"])
+        self.assertEqual(by_id["a"]["group_id"], by_id["b"]["group_id"])
+        self.assertNotEqual(by_id["a"]["group_id"], by_id["d"]["group_id"])
+        self.assertEqual(by_id["a"]["data"], {"pairs": [1]})
+        self.assertEqual(by_id["a"]["apply_files"], [])
+        self.assertEqual(by_id["n"]["data"]["text"], "Stage note")
+        self.assertEqual(by_id["n"]["kind"], "Group")
+        self.assertEqual(env["_migrate_groups"](migrated), migrated)
+        execution = env["_execution_records"](migrated)
+        self.assertEqual([item["id"] for item in execution], ["a", "b", "c", "d"])
+        self.assertEqual(execution[0]["apply_files"], ["Walk"])
+
+    def test_group_mute_and_clip_filter_exclude_children_from_execution(self):
+        import os
+        env = scope("_ordered_groups", "_execution_records", "_animation_filename",
+                    "_applies_to_clip", "_validate_sequence", os=os)
+        rows = [
+            {"id": "g", "kind": "Group", "order": 10, "enabled": True, "apply_files": ["Walk"]},
+            {"id": "a", "kind": "Constraint", "order": 50, "enabled": True, "group_id": "g"},
+            {"id": "b", "kind": "Bake", "order": 20, "enabled": False, "group_id": "g"},
+            {"id": "c", "kind": "Save", "order": 30, "enabled": True},
+        ]
+        execution = env["_execution_records"](rows)
+        self.assertEqual([item["id"] for item in execution], ["a", "c"])
+        self.assertEqual([item["id"] for item in env["_validate_sequence"](True, execution, clip="Run.fbx")], ["c"])
+        self.assertEqual([item["id"] for item in env["_validate_sequence"](True, execution, clip="Walk.fbx")], ["a", "c"])
+        rows[0]["enabled"] = False
+        self.assertEqual([item["id"] for item in env["_execution_records"](rows)], ["c"])
+        rows[0]["group_id"] = "g"
+        with self.assertRaisesRegex(ValueError, "Invalid Retarget group membership"):
+            env["_ordered_groups"](rows)
+
+    def test_drag_group_moves_whole_block_and_module_can_enter_or_leave(self):
+        rows = [
+            {"id": "a", "kind": "Constraint", "order": 10},
+            {"id": "g", "kind": "Group", "order": 20},
+            {"id": "b", "kind": "Bake", "order": 30, "group_id": "g"},
+            {"id": "c", "kind": "Save", "order": 40},
+        ]
+        state = {"steps": rows, "expanded": {}}
+        env = scope("_get_step", "_sorted_steps", "_drop_step", _STATE=state,
+                    UIs={}, _collect_card_orders=lambda: None, _sync_card_order=lambda: None,
+                    _status=lambda msg: None)
+        order = lambda: [item["id"] for item in env["_sorted_steps"]()]
+        env["_drop_step"]("a", 3, "g")
+        self.assertEqual(order(), ["g", "b", "a", "c"])
+        self.assertEqual(rows[0]["group_id"], "g")
+        self.assertTrue(state["expanded"]["g"])
+        env["_drop_step"]("g", 4, "")
+        self.assertEqual(order(), ["c", "g", "b", "a"])
+        env["_drop_step"]("a", 0, "")
+        self.assertEqual(order(), ["a", "c", "g", "b"])
+        self.assertEqual(rows[0]["group_id"], "")
+        env["_drop_step"]("g", 0, "g")
+        self.assertEqual(order(), ["g", "b", "a", "c"])
+        self.assertFalse(rows[1]["group_id"])
 
 
 if __name__ == "__main__":
