@@ -677,29 +677,50 @@ def bindSkin(*arr):
 
     
 def copyJointBind(*arr):
-    currentSelection = cmds.ls(selection=True)
-    sourceMesh = cmds.ls(selection=True)[0]
-    targetMesh = cmds.ls(selection=True)[1:]
-    skinCluster = pm.mel.eval('findRelatedSkinCluster '+sourceMesh)
-    bindJoint = cmds.skinCluster(skinCluster,query=True,inf=True)
-    for mesh in targetMesh:
-        cmds.select(clear=True)
-        cmds.select(mesh)
-        pm.mel.eval('DeleteHistory;')
-        for attr in ["tx","ty","tz","rx","ry","rz","sx","sy","sz"]:
-            cmds.setAttr(mesh+"."+attr,lock=False)
-        pm.mel.eval('makeIdentity -apply true -t 1 -r 1 -s 1 -n 0 -pn 1;')
-        pm.mel.eval('ResetTransformations;')
-        cmds.select(bindJoint,add=True)
-        bindSkin()
-        cmds.select(clear=True)
-        cmds.select(sourceMesh)
-        cmds.select(mesh,add=True)
-        currentSkinCluster = pm.mel.eval('findRelatedSkinCluster '+mesh)
+    currentSelection = cmds.ls(selection=True, long=True) or []
+    if len(currentSelection) < 2:
+        cmds.warning("Select source mesh first, then destination mesh(es).")
+        return False
 
-        pm.mel.eval('copySkinWeights -ss '+skinCluster+' -ds '+currentSkinCluster+' -noMirror -surfaceAssociation closestPoint -influenceAssociation closestJoint -influenceAssociation oneToOne -normalize;')
+    meshes = []
+    for node in currentSelection:
+        if cmds.nodeType(node) == "mesh":
+            node = (cmds.listRelatives(node, parent=True, fullPath=True) or [node])[0]
+        shapes = cmds.listRelatives(node, shapes=True, noIntermediate=True, fullPath=True, type="mesh") or []
+        if len(shapes) != 1 or node in meshes:
+            cmds.warning("Select distinct mesh transforms with one visible mesh shape.")
+            return False
+        meshes.append(node)
+    sourceMesh, targetMesh = meshes[0], meshes[1:]
+    skins = cmds.ls(cmds.listHistory(sourceMesh, pruneDagObjects=True) or [], type="skinCluster") or []
+    if len(skins) != 1:
+        cmds.warning("Source mesh must have one skinCluster.")
+        return False
+    skinCluster = skins[0]
+    bindJoint = cmds.skinCluster(skinCluster, query=True, influence=True) or []
+    bindJoint = cmds.ls(bindJoint, long=True) or []
+    if not bindJoint or any(cmds.nodeType(joint) != "joint" for joint in bindJoint):
+        cmds.warning("Source skin must have joint influences.")
+        return False
 
-        cmds.select(currentSelection)
+    try:
+        for mesh in targetMesh:
+            cmds.select(mesh, replace=True)
+            cmds.delete(mesh, constructionHistory=True)
+            for attr in ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"):
+                cmds.setAttr(mesh + "." + attr, lock=False)
+            cmds.makeIdentity(mesh, apply=True, translate=True, rotate=True, scale=True, normal=False, preserveNormals=True)
+            pm.mel.eval("ResetTransformations;")
+            currentSkinCluster = cmds.skinCluster(
+                bindJoint, mesh, toSelectedBones=True, bindMethod=3,
+                normalizeWeights=1, weightDistribution=0, mi=4, dr=4, rui=False)[0]
+            cmds.copySkinWeights(sourceSkin=skinCluster, destinationSkin=currentSkinCluster,
+                                 noMirror=True, surfaceAssociation="closestPoint",
+                                 influenceAssociation=["closestJoint", "oneToOne"], normalize=True)
+    finally:
+        cmds.select(currentSelection, replace=True)
+    return True
+
 
 def fixInitial(*arr):
     cmds.lockNode('initialShadingGroup', l=0, lockUnpublished=0)
