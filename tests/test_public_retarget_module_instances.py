@@ -164,5 +164,81 @@ class ModuleInstanceTests(unittest.TestCase):
             env["_validate_sequence"](True, rows)
 
 
+    def test_apply_files_match_exact_basename_with_optional_extension(self):
+        import os
+        import re
+        env = scope("_animation_filename", "_normalize_apply_files", "_applies_to_clip",
+                    os=os, re=re)
+        names = env["_normalize_apply_files"]("Walk\nRun.fbx, WALK; C:\\Clips\\Jump.ma")
+        self.assertEqual(names, ["Walk", "Run.fbx", "Jump.ma"])
+        matches = env["_applies_to_clip"]
+        item = {"apply_files": names}
+        self.assertTrue(matches(item, r"D:\OldAnim\WALK.FBX"))
+        self.assertTrue(matches(item, "/clips/Walk.ma"))
+        self.assertTrue(matches(item, "/clips/run.FBX"))
+        self.assertFalse(matches(item, "/clips/Run.ma"))
+        self.assertFalse(matches(item, "/clips/WalkFast.fbx"))
+        self.assertFalse(matches(item, ""))
+        self.assertTrue(matches({}, ""))
+        self.assertTrue(matches({"apply_files": []}, "Anything.fbx"))
+
+    def test_file_filters_validate_only_active_steps_per_clip(self):
+        import os
+        env = scope("_animation_filename", "_applies_to_clip", "_validate_sequence", os=os)
+        rows = [
+            {"id": "s1", "kind": "Save", "enabled": True, "order": 10, "apply_files": ["Walk"]},
+            {"id": "b", "kind": "Bake", "enabled": True, "order": 20, "apply_files": ["Run"]},
+            {"id": "s2", "kind": "Save", "enabled": True, "order": 30, "apply_files": ["Run"]},
+            {"id": "m", "kind": "Constraint", "enabled": False, "order": 5},
+        ]
+        validate = env["_validate_sequence"]
+        self.assertEqual([x["id"] for x in validate(True, rows, clip="Walk.fbx")], ["s1"])
+        self.assertEqual([x["id"] for x in validate(True, rows, clip="Run.fbx")], ["b", "s2"])
+        self.assertEqual(validate(True, rows, clip="Jump.fbx"), [])
+        rows[1]["apply_files"].append("Walk")
+        with self.assertRaisesRegex(ValueError, "must be the last"):
+            validate(True, rows, clip="Walk.fbx")
+
+    def test_manual_run_and_batch_use_active_animation(self):
+        import os
+        calls, messages = [], []
+        env = scope("_animation_filename", "_applies_to_clip", "_run_step", os=os, copy=copy,
+                    _module=lambda kind: SimpleNamespace(Run=lambda data, ctx: calls.append(kind)),
+                    _status=messages.append,
+                    rt=SimpleNamespace(animation_files=lambda path: ["Walk.fbx", "Run.fbx"]))
+        item = {"id": "a", "kind": "Constraint", "name": "Constraint", "data": {}, "apply_files": ["Walk"]}
+        run = env["_run_step"]
+        run(item, {"old_animations_mode": "File", "old_animations_path": "Walk.fbx"})
+        run(item, {"old_animations_mode": "Folder", "old_animations_path": "folder"})
+        run(item, {"animation_path": "Run.fbx", "old_animations_mode": "File", "old_animations_path": "Walk.fbx"})
+        run(item, {"animation_path_override": "Walk.fbx", "animation_path": "Run.fbx"})
+        run(dict(item, kind="Animation"), {"old_animations_mode": "Folder", "old_animations_path": "folder"})
+        self.assertEqual(calls, ["Constraint", "Constraint", "Animation"])
+        self.assertEqual(sum(message.startswith("Skip ") for message in messages), 2)
+
+    def test_filtered_save_and_alignment_are_not_required_for_other_clips(self):
+        import os
+        calls = []
+        def run(item, context):
+            calls.append(item["kind"])
+            if item["kind"] == "Save":
+                context["output_path"] = "walk.ma"
+        env = scope("_animation_filename", "_applies_to_clip", "_validate_sequence", "_process_clip", os=os,
+                    _general_context=lambda general, context: dict(context, target_namespace="Rig"),
+                    _import_assets_with_fbx_mode=lambda general, clip, context: None,
+                    _status=lambda msg: None, _run_step=run,
+                    rt=SimpleNamespace(auto_root=lambda namespace: calls.append("auto_root")))
+        steps = [
+            {"kind": "Rotate", "enabled": True, "order": 10, "apply_files": ["Walk"]},
+            {"kind": "Bake", "enabled": True, "order": 20},
+            {"kind": "Save", "enabled": True, "order": 30, "apply_files": ["Walk"]},
+        ]
+        self.assertIsNone(env["_process_clip"]({}, "Run.fbx", steps))
+        self.assertEqual(calls, ["Bake"])
+        calls.clear()
+        self.assertEqual(env["_process_clip"]({}, "Walk.fbx", steps), "walk.ma")
+        self.assertEqual(calls, ["auto_root", "Rotate", "Bake", "Save"])
+
+
 if __name__ == "__main__":
     unittest.main()
