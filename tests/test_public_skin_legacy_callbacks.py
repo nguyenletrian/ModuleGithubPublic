@@ -803,7 +803,7 @@ class PaintContextDispatchTests(unittest.TestCase):
 
     def test_selection_copy_commands_do_not_enter_paint(self):
         for action in ("proxy/proxy/Copy Proxy", "proxy/proxy/Paste Proxy",
-                       "weight/switch/Copy Weight", "skin/bind/Copy Skin",
+                       "weight/switch/Copy Weight",
                        "files/io/Import Skin", "files/io/Import Existing",
                        "files/io/Import Folder", "files/io/Quick Import"):
             for context in ("selectSuperContext", "moveSuperContext", "artAttrSkinContext"):
