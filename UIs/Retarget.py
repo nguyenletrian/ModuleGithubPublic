@@ -97,7 +97,7 @@ def _new_step(kind, order):
         identifier = uuid.uuid4().hex
     return {"id": identifier, "kind": kind,
             "name": module.LABEL, "order": int(order), "enabled": kind != "Note",
-            "data": module.DefaultSetting()}
+            "apply_files": [], "data": module.DefaultSetting()}
 
 
 def _default_steps():
@@ -211,6 +211,37 @@ def _take_general(records, explicit=None):
     return retained
 
 
+def _animation_filename(path):
+    return str(path or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _normalize_apply_files(value):
+    if isinstance(value, str):
+        value = re.split(r"[\r\n,;]+", value)
+    names = []
+    seen = set()
+    for entry in value or []:
+        name = _animation_filename(entry)
+        if name and name.casefold() not in seen:
+            names.append(name)
+            seen.add(name.casefold())
+    return names
+
+
+def _applies_to_clip(item, clip):
+    names = item.get("apply_files") or []
+    if not names:
+        return True
+    filename = _animation_filename(clip).casefold()
+    if not filename:
+        return False
+    stem = os.path.splitext(filename)[0]
+    return any(name.casefold() == filename or
+               (os.path.splitext(name)[1].lower() not in (".fbx", ".ma", ".mb")
+                and name.casefold() == stem)
+               for name in names)
+
+
 def _validate_entries(records):
     if not isinstance(records, list):
         raise ValueError("Retarget profile steps must be a list.")
@@ -265,6 +296,7 @@ def _validate_entries(records):
             "name": label,
             "order": int(item.get("order", (index + 1) * 10)),
             "enabled": kind != "Note" and bool(item.get("enabled", True)),
+            "apply_files": _normalize_apply_files(item.get("apply_files")) if kind != "Note" else [],
             "data": defaults,
         })
     return cleaned
@@ -428,6 +460,7 @@ def _read_manifest():
             "name": label,
             "order": order,
             "enabled": item["kind"] != "Note" and bool(item["enabled"]),
+            "apply_files": _normalize_apply_files(item.get("apply_files")) if item["kind"] != "Note" else [],
         })
     return result
 
@@ -499,6 +532,7 @@ def _write_profile(snapshot=None, verify=None):
             "name": step["name"],
             "order": int(step["order"]),
             "enabled": bool(step["enabled"]),
+            "apply_files": list(step.get("apply_files") or []),
         })
         instance_payloads.append((file_path, {
             "version": 3, "id": step["id"], "kind": step["kind"],
@@ -638,6 +672,7 @@ def _read_profile():
                     "name": saved_record["name"],
                     "order": saved_record["order"],
                     "enabled": saved_record["enabled"],
+                    "apply_files": entry.get("apply_files", saved_record.get("apply_files", [])),
                     "data": saved_record["data"]}
         records.append(item)
     return _validate_entries(_take_general(records))
@@ -1318,6 +1353,27 @@ class RetargetCard(QtWidgets.QFrame):
             detail.addWidget(self.name)
             self.name.textChanged.connect(_queue_save)
 
+        self.apply_files = None
+        if self.kind != "Note":
+            filter_row = QtWidgets.QHBoxLayout()
+            filter_row.setSpacing(4)
+            label = QtWidgets.QLabel("Apply Files")
+            self.apply_files = QtWidgets.QPlainTextEdit()
+            self.apply_files.setPlainText("\n".join(record.get("apply_files") or []))
+            self.apply_files.setPlaceholderText("All files if empty | one name per line")
+            self.apply_files.setToolTip("Only run for these Old Animation filenames. Separate names by newline, comma or semicolon. Extension optional; exact match, case-insensitive.")
+            self.apply_files.setFixedHeight(self.apply_files.fontMetrics().lineSpacing() * 2
+                                           + int(self.apply_files.document().documentMargin() * 2)
+                                           + self.apply_files.frameWidth() * 2 + 2)
+            self.apply_files.textChanged.connect(_queue_save)
+            filter_row.addWidget(label)
+            filter_row.addWidget(self.apply_files, 1)
+            pick_files = QtWidgets.QPushButton("Pick Files")
+            pick_files.setToolTip("Append selected animation filenames to this module")
+            pick_files.clicked.connect(lambda checked=False: _safe(self._pick_apply_files))
+            filter_row.addWidget(pick_files)
+            detail.addLayout(filter_row)
+
         fields = list(_module(self.kind).Fields())
         left_title, left, right_title, right, shared = (
             _module_field_columns(self.kind, fields))
@@ -1359,6 +1415,15 @@ class RetargetCard(QtWidgets.QFrame):
         if self.enabled is not None:
             self.enabled.toggled.connect(_queue_save)
         self.refresh_title(record)
+
+    def _pick_apply_files(self):
+        source = str(_general_from_form().get("old_animations_path") or "")
+        folder = source if os.path.isdir(source) else os.path.dirname(source)
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Apply Module to Animation Files", folder, "Animation (*.fbx *.ma *.mb);;All Files (*)")
+        if paths:
+            names = _normalize_apply_files(self.apply_files.toPlainText())
+            self.apply_files.setPlainText("\n".join(_normalize_apply_files(names + paths)))
 
     def refresh_title(self, record):
         # The visible name stays unchanged. The unique instance ID is in the tooltip.
@@ -2602,6 +2667,7 @@ class RetargetCard(QtWidgets.QFrame):
                       "mirror": bool(values.get("mirror", True))}
         return {"name": name, "order": self.order.value(),
                 "enabled": self.enabled.isChecked() if self.enabled is not None else False,
+                "apply_files": _normalize_apply_files(self.apply_files.toPlainText()) if self.apply_files is not None else [],
                 "data": values}
 
 
@@ -2984,7 +3050,7 @@ def _verify_saved_profile(path, snapshot):
     expected_manifest = [
         {"id": item["id"], "kind": item["kind"],
          "name": item["name"], "order": int(item["order"]),
-         "enabled": bool(item["enabled"])}
+         "enabled": bool(item["enabled"]), "apply_files": list(item.get("apply_files") or [])}
         for item in steps
     ]
     expected_expanded = {
@@ -3032,11 +3098,12 @@ def _save_all(*args):
     return _safe(work)
 
 
-def _validate_sequence(batch, records=None):
+def _validate_sequence(batch, records=None, clip=None):
     """Validate the execution sequence sorted by each module's saved order."""
     ordered = (_sorted_steps() if records is None else
                sorted(records, key=lambda item: int(item["order"])))
-    steps = [step for step in ordered if step.get("enabled") and step["kind"] != "Note"]
+    steps = [step for step in ordered if step.get("enabled") and step["kind"] != "Note"
+             and (clip is None or _applies_to_clip(step, clip))]
     seen = set()
     for item in steps:
         kind = item["kind"]
@@ -3063,8 +3130,9 @@ def _saved_execution_steps(batch):
         raise ValueError(
             "No saved RetargetData for this scene. Click Save on the "
             "Retarget form before running.")
-    steps = _validate_sequence(batch, manifest)
-    _status("Retarget.json run order: " + " -> ".join(
+    steps = sorted((item for item in manifest if item.get("enabled") and item["kind"] != "Note"),
+                   key=lambda item: int(item["order"]))
+    _status("Retarget.json candidate run order: " + " -> ".join(
         "{}({})".format(item["kind"], item["order"]) for item in steps))
     return steps
 
@@ -3072,6 +3140,15 @@ def _saved_execution_steps(batch):
 def _run_step(item, context):
     if item["kind"] == "Note":
         return None
+    if item.get("apply_files"):
+        clip = context.get("animation_path_override") or context.get("animation_path")
+        if not clip and context.get("old_animations_mode") == "File":
+            clip = context.get("old_animations_path")
+        if not clip and item["kind"] == "Animation":
+            clip = rt.animation_files(context.get("old_animations_path") or "")[0]
+        if not _applies_to_clip(item, clip):
+            _status("Skip {}: {}".format(item["name"], _animation_filename(clip) or "No active animation file; load an animation first"))
+            return None
     result = _module(item["kind"]).Run(copy.deepcopy(item["data"]), context)
     _status("{} [{}]: {}".format(item["name"], item["id"][:8], result))
     return result
@@ -3149,6 +3226,7 @@ def _import_assets_with_fbx_mode(general, clip, context):
 
 def _process_clip(general, clip, steps):
     """Process one clip inside the Maya scene that is already open."""
+    steps = _validate_sequence(True, steps, clip=clip)
     context = _general_context(
         general, {"batch": True, "animation_path_override": clip,
                   "pre_bake": True})
@@ -3265,7 +3343,6 @@ def _run_retarget(*args):
     """Use the current scene; reopen that same base before each extra clip."""
     def work():
         manifest = _saved_execution_steps(True)
-        steps = [_read_instance(item) for item in manifest]
         general = _normalize_general(_STATE["general"])
         _general_context(general, {})
 
@@ -3276,11 +3353,14 @@ def _run_retarget(*args):
         if mode == "Folder" and not os.path.isdir(source):
             raise ValueError("Old Animations Folder must be an existing folder.")
         clips = rt.animation_files(source)
+        # Validate the actual pipeline of each clip before changing the scene.
+        steps = [_read_instance(item) for item in manifest if any(_applies_to_clip(item, clip) for clip in clips)]
+        plans = [_validate_sequence(True, steps, clip=clip) for clip in clips]
         rt.ensure_file(general["new_path"])
         pose = str(general.get("reference_pose_path") or "").strip()
         if pose:
             rt.ensure_file(pose)
-        save_enabled = any(item["kind"] == "Save" for item in steps)
+        save_enabled = any(item["kind"] == "Save" for plan in plans for item in plan)
         if save_enabled and not str(general["output_folder"]).strip():
             raise ValueError("Set Output Folder when Save Retarget is enabled.")
 
@@ -3294,6 +3374,7 @@ def _run_retarget(*args):
         template, temporary = _scene_template(
             original, needed=(len(clips) > 1 or save_enabled))
         completed = []
+        saved_count = 0
         success = False
         try:
             for index, clip in enumerate(clips):
@@ -3301,8 +3382,14 @@ def _run_retarget(*args):
                 if index:
                     _status("Reopening base scene: " + str(template))
                     _open_scene_template(template, original)
-                output = _process_clip(general, clip, steps)
-                completed.append(output if save_enabled else clip)
+                plan = plans[index]
+                for item in manifest:
+                    if not _applies_to_clip(item, clip):
+                        _status("Skip {}: {}".format(item["name"], _animation_filename(clip)))
+                output = _process_clip(general, clip, plan)
+                completed.append(output or clip)
+                if output:
+                    saved_count += 1
             success = True
         finally:
             try:
@@ -3316,8 +3403,8 @@ def _run_retarget(*args):
                     temporary.cleanup()
                 _STATE["context"] = {}
         if save_enabled:
-            _status("Retarget complete: {} scenes saved.".format(
-                len(completed)))
+            _status("Retarget complete: {} clip(s) processed, {} scenes saved.".format(
+                len(completed), saved_count))
         else:
             _status("Retarget complete: {} clip(s) processed.".format(
                 len(completed)))
