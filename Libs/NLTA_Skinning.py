@@ -6,6 +6,7 @@ import maya.cmds as cmds
 import maya.mel as mel
 import pymel.core as pm
 import xml.dom.minidom as xd
+from xml.parsers.expat import ExpatError
 import maya.api.OpenMaya as om
 import maya.api.OpenMayaAnim as oma
 
@@ -1265,37 +1266,91 @@ def ExportFolderSkinQuick(*arr):
     ExportFolderSkinSingle(exportFolder)
     cmds.warning("Done!!!")
 
-def ImportAllSkinUrl(folder, keepHistory, *arr):
+def _SkinXmlData(fileLink):
+    root = xd.parse(fileLink)
+    shapes = root.getElementsByTagName("shape")
+    if len(shapes) != 1:
+        raise ValueError("Expected one geometry in skin XML.")
+    count = int(shapes[0].getAttribute("size"))
+    if count <= 0:
+        raise ValueError("Invalid component count in skin XML.")
+    joints = list(dict.fromkeys(element.getAttribute("source")
+                               for element in root.getElementsByTagName("weights")
+                               if element.getAttribute("source")))
+    if not joints:
+        raise ValueError("No influences in skin XML.")
+    return count, joints
+
+
+def _SkinComponentCount(shape):
+    if cmds.nodeType(shape) == "mesh":
+        return cmds.polyEvaluate(shape, vertex=True)
+    return len(cmds.ls(shape + ".cv[*][*]", flatten=True) or [])
+
+
+def ImportAllSkinUrl(folder, keepHistory, *arr, geometry=None):
     if not os.path.isdir(folder):
-        cmds.confirmDialog(title="Confirm", message="Dont have data!", button=["Yes"], defaultButton="Yes", cancelButton="Yes")
+        cmds.warning("Skin data folder not found: " + folder)
         return False
     jsonPath = os.path.join(folder, "skinData.json")
     jsonData = NLTA_General.readJsonFile(jsonPath) if os.path.exists(jsonPath) else {}
-    cmds.currentTime(0)
-    imported = False
-    for transform in _SkinGeometryTransforms():
+    targets = _SkinGeometryTransforms(geometry)
+    if not targets:
+        cmds.warning("No geometry to import skin weights onto.")
+        return False
+
+    planned = []
+    skipped = 0
+    for transform in targets:
         transformName = transform.replace("|", "&").replace(":", "%")
         fileLink = os.path.join(folder, transformName + ".xml")
-        if not os.path.exists(fileLink):
+        if not os.path.isfile(fileLink):
+            cmds.warning("No skin XML for " + transform)
+            skipped += 1
             continue
-        joints = []
-        for element in xd.parse(fileLink).getElementsByTagName("weights"):
-            source = element.getAttribute("source")
-            if source and source not in joints:
-                joints.append(source)
-        if not joints:
+        try:
+            count, joints = _SkinXmlData(fileLink)
+        except (ValueError, OSError, ExpatError) as error:
+            cmds.warning("Invalid skin XML for {}: {}".format(transform, error))
+            skipped += 1
+            continue
+        shape = _SkinGeometryShape(transform)
+        if _SkinComponentCount(shape) != count:
+            cmds.warning("Component count differs from skin XML: " + transform)
+            skipped += 1
             continue
         existing = _SkinGeometryCluster(transform)
-        isSurface = cmds.nodeType(_SkinGeometryShape(transform)) == "nurbsSurface"
-        if keepHistory and not existing:
-            cmds.warning("No existing skinCluster on {}.".format(transform))
-            continue
-        validJoints = [joint for joint in joints if cmds.objExists(joint)]
+        isSurface = cmds.nodeType(shape) == "nurbsSurface"
+        validJoints = []
         for joint in joints:
-            if joint not in validJoints:
-                cmds.warning("Cannot find skin influence: " + joint)
-        if not validJoints:
+            matches = cmds.ls(joint, long=True) or []
+            matches = [node for node in matches if cmds.nodeType(node) in ("joint", "transform")]
+            if len(matches) != 1:
+                cmds.warning("Missing or ambiguous skin influence: " + joint)
+            else:
+                validJoints.append(matches[0])
+        if len(validJoints) != len(joints) or len(set(validJoints)) != len(joints):
+            skipped += 1
             continue
+        if keepHistory or (isSurface and existing):
+            if not existing:
+                cmds.warning("No existing skinCluster on " + transform)
+                skipped += 1
+                continue
+            bound = cmds.skinCluster(existing, query=True, influence=True) or []
+            bound = set(cmds.ls(bound, long=True) or [])
+            if bound != set(validJoints):
+                cmds.warning("Existing skin influences differ from XML: " + transform)
+                skipped += 1
+                continue
+        planned.append((transform, transformName, validJoints, existing, isSurface))
+
+    if not planned:
+        cmds.warning("No skin weights imported.")
+        return False
+    cmds.currentTime(0)
+    imported = 0
+    for transform, transformName, validJoints, existing, isSurface in planned:
         # Keep Surface construction history and existing skin connections intact.
         if not keepHistory and not isSurface:
             cmds.delete(transform, constructionHistory=True)
@@ -1333,7 +1388,7 @@ def ImportAllSkinUrl(folder, keepHistory, *arr):
                 desired = jsonData[transformName]["skinName"]
                 if desired != skinName and not cmds.objExists(desired):
                     cmds.rename(skinName, desired)
-            imported = True
+            imported += 1
         finally:
             for shape, value in visibility.items():
                 try:
@@ -1342,18 +1397,28 @@ def ImportAllSkinUrl(folder, keepHistory, *arr):
                     pass
             for source, plug in connections:
                 cmds.connectAttr(source, plug, force=True)
-    return imported
+    if skipped:
+        cmds.warning("Imported {} skin(s); skipped {} geometry item(s).".format(imported, skipped))
+    elif imported:
+        cmds.warning("Imported {} skin(s).".format(imported))
+    return bool(imported) and not skipped
 
 
 def ImportAllSkin(*arr):
-    folder = os.path.dirname(pm.sceneName())+"/"+'bnlta_all_skins_export'
-    ImportAllSkinUrl(folder,False)
-    cmds.warning("Done!!!")
+    scene = cmds.file(query=True, sceneName=True)
+    if not scene:
+        cmds.warning("Please save scene first")
+        return False
+    return ImportAllSkinUrl(os.path.join(os.path.dirname(scene), "bnlta_all_skins_export"), False)
+
 
 def ImportAllSkinExist(*arr):
-    folder = os.path.dirname(pm.sceneName())+"/"+'bnlta_all_skins_export'
-    ImportAllSkinUrl(folder,True)
-    cmds.warning("Done!!!")
+    scene = cmds.file(query=True, sceneName=True)
+    if not scene:
+        cmds.warning("Please save scene first")
+        return False
+    return ImportAllSkinUrl(os.path.join(os.path.dirname(scene), "bnlta_all_skins_export"), True)
+
 
 def ImportFolderSkinSingle(url, *arr):
     if not url or not os.path.isdir(url):
@@ -1361,10 +1426,11 @@ def ImportFolderSkinSingle(url, *arr):
         return False
 
     importedNodes = []
-    for file_ in NLTA_General.GetFiles(url, "obj") or []:
-        filePath = os.path.join(url, file_ + ".obj")
+    for file_ in sorted(os.listdir(url)):
+        if not file_.lower().endswith(".obj") or not os.path.isfile(os.path.join(url, file_)):
+            continue
         importedNodes.extend(cmds.file(
-            filePath, i=True, type="OBJ", ignoreVersion=True, ra=True,
+            os.path.join(url, file_), i=True, type="OBJ", ignoreVersion=True, ra=True,
             mergeNamespacesOnClash=False, namespace=":", options="mo=1",
             pr=True, returnNewNodes=True
         ) or [])
@@ -1376,35 +1442,27 @@ def ImportFolderSkinSingle(url, *arr):
             pr=True, returnNewNodes=True
         ) or [])
     importedGeometry = _SkinGeometryTransforms(importedNodes)
-    if importedGeometry:
-        cmds.select(importedGeometry, r=True)
-    ImportAllSkinUrl(url, False)
-    cmds.warning("Done!!!")
-    return True
+    if not importedGeometry:
+        cmds.warning("No geometry imported from folder: " + url)
+        return False
+    cmds.select(importedGeometry, r=True)
+    return ImportAllSkinUrl(url, False, geometry=importedGeometry)
 
 
 def ImportFolderSkin(*arr):
     result = cmds.fileDialog2(dialogStyle=2, fileMode=3, caption="Select Folder") or []
     if result:
-        ImportFolderSkinSingle(result[0])
+        return ImportFolderSkinSingle(result[0])
+    return False
+
 
 def ImportFolderSkinQuick(*arr):
     scenePath = cmds.file(q=True, sn=True)
     if not scenePath:
         cmds.warning("Please save scene first")
-        return
-    sceneFolder = os.path.dirname(scenePath)
-    importFolder = os.path.join(
-        sceneFolder,
-        "NLTA_Data",
-        "MeshExport"
-    )
-    importFolder = importFolder.replace("\\", "/")
-    if not os.path.exists(importFolder):
-        cmds.warning("Import folder not found:\n" + importFolder)
-        return
-    ImportFolderSkinSingle(importFolder, False)
-    cmds.warning("Import Done!!!")
+        return False
+    importFolder = os.path.join(os.path.dirname(scenePath), "NLTA_Data", "MeshExport")
+    return ImportFolderSkinSingle(importFolder.replace("\\", "/"))
 
 
 def fixMaxInfluence(*arr, maxInfluence=None):
