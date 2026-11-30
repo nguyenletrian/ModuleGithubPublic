@@ -9,6 +9,7 @@ import maya.cmds as cmds
 _TEST_SOURCE = "NLTA_TestAnimSource"
 _TEST_CONSTRAINT = "NLTA_TestAnimConstraint"
 _TEST_POSE = "NLTA_TestAnimPose"
+_TEST_SPACE = "NLTA_TestAnimSpace"
 _STEP = 30
 session = {"drivers": [], "controls": [], "start": None, "end": None}
 
@@ -94,7 +95,13 @@ def _remove_drivers(drivers):
             constraint = cmds.getAttr(driver + "." + _TEST_CONSTRAINT)
             if constraint and cmds.objExists(constraint):
                 cmds.delete(constraint)
+        # New drivers have a dedicated, marked orientation parent. Legacy
+        # drivers have no such marker and must never delete their rig parent.
+        parents = cmds.listRelatives(driver, parent=True, fullPath=True) or []
+        space_group = parents[0] if parents and cmds.objExists(parents[0] + "." + _TEST_SPACE) else None
         cmds.delete(driver)
+        if space_group and not cmds.listRelatives(space_group, children=True):
+            cmds.delete(space_group)
         removed += 1
     _restore_poses(restores)
     return removed
@@ -114,13 +121,22 @@ def _available_channels(control, kind):
 
 def _make_driver(control, space, kind, channels, initial_pose, origin):
     parent = (cmds.listRelatives(control, parent=True, fullPath=True) or [None])[0]
-    name = "NLTA_TestAnim_" + control.rsplit("|", 1)[-1].replace(":", "_") + "_DRV"
-    kwargs = {"name": name, "skipSelect": True}
+    name = "NLTA_TestAnim_" + control.rsplit("|", 1)[-1].replace(":", "_")
+    kwargs = {"name": name + "_SPACE", "skipSelect": True}
     if space == "local" and parent:
         kwargs["parent"] = parent
-    driver = cmds.createNode("transform", **kwargs)
-    constraint = None
+    space_group = cmds.createNode("transform", **kwargs)
+    driver = constraint = None
     try:
+        cmds.addAttr(space_group, longName=_TEST_SPACE, dataType="string")
+        cmds.setAttr(space_group + "." + _TEST_SPACE, control, type="string")
+        # Match the basis on the parent, not on the animated Euler channels.
+        if space == "local":
+            cmds.matchTransform(space_group, control, position=True, rotation=True)
+        else:
+            cmds.matchTransform(space_group, control, position=True)
+        driver = cmds.createNode("transform", name=name + "_DRV",
+                                 parent=space_group, skipSelect=True)
         cmds.addAttr(driver, longName=_TEST_SOURCE, dataType="string")
         cmds.setAttr(driver + "." + _TEST_SOURCE, control, type="string")
         cmds.addAttr(driver, longName=_TEST_POSE, dataType="string")
@@ -129,10 +145,6 @@ def _make_driver(control, space, kind, channels, initial_pose, origin):
             json.dumps({"control": control, "channels": {
                 attr: initial_pose[attr] for attr in channels}, "origin": origin}),
             type="string")
-        if space == "local":
-            cmds.matchTransform(driver, control, position=True, rotation=True)
-        else:
-            cmds.matchTransform(driver, control, position=True)
         skip = [axis for axis in "xyz" if kind[0] + axis not in channels]
         options = {"maintainOffset": True}
         if skip:
@@ -144,13 +156,13 @@ def _make_driver(control, space, kind, channels, initial_pose, origin):
 
         cmds.addAttr(driver, longName=_TEST_CONSTRAINT, dataType="string")
         cmds.setAttr(driver + "." + _TEST_CONSTRAINT, constraint, type="string")
-        cmds.setAttr(driver + ".visibility", 0)
+        cmds.setAttr(space_group + ".visibility", 0)
         return driver
     except RuntimeError:
         if constraint and cmds.objExists(constraint):
             cmds.delete(constraint)
-        if cmds.objExists(driver):
-            cmds.delete(driver)
+        if cmds.objExists(space_group):
+            cmds.delete(space_group)
         _restore_poses([{"control": control, "channels": {
             attr: initial_pose[attr] for attr in channels}}])
         raise
@@ -164,16 +176,15 @@ def _animate_driver(driver, kind, channels, start, origin, finish):
     at origin/finish keep unselected controls still during serial tests.
     """
     amount = 90 if kind == "rotate" else _distance
-    original = {attr: cmds.getAttr(driver + "." + attr) for attr in channels}
+    # The child driver starts at identity in its matched space.
     for attr in channels:
-        base = original[attr]
-        cmds.setKeyframe(driver, attribute=attr, time=origin, value=base)
+        cmds.setKeyframe(driver, attribute=attr, time=origin, value=0)
         offset = "xyz".index(attr[-1]) * 5 * _STEP
         for index, delta in enumerate((0, -amount, 0, amount, 0), 1):
             cmds.setKeyframe(
                 driver, attribute=attr,
-                time=start + offset + index * _STEP, value=base + delta)
-        cmds.setKeyframe(driver, attribute=attr, time=finish, value=base)
+                time=start + offset + index * _STEP, value=delta)
+        cmds.setKeyframe(driver, attribute=attr, time=finish, value=0)
 
 
 _distance = 5.0
