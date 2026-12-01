@@ -272,7 +272,7 @@ def readJsonFile(url,*arr):
         return(data)
 
     else:
-        print("!: File is not exists!")
+        print("!: File is not exists! " + str(url))
 
 def writeJsonFile(url, data):
     folder = os.path.dirname(url)

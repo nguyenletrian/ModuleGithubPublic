@@ -2,7 +2,6 @@ import os
 import inspect
 import ast
 import sys
-import SnapIKFK
 import maya.cmds as cmds
 import pymel.core as pm
 from functools import partial
@@ -200,6 +199,7 @@ def _pattern_data_path(data):
 
 def BuildLegacySwitchIKFK(datas):
     """Preserve original SnapIKFK GUI setup and per-record switch creation."""
+    import SnapIKFK
     tool = SnapIKFK.SetupSnapIKFK()
 
     controlExist = False

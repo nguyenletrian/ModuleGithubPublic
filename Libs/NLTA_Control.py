@@ -410,343 +410,271 @@ def CopyShape(*arr):
     else:
         cmds.confirmDialog(title="Confirm", message="Please more than two shape", button=["Yes"], defaultButton="Yes", cancelButton="Yes")
 
-def QuickExportCurve(data,*arr):
-    folder_temp = os.path.dirname(pm.sceneName())
-    if not folder_temp:
-        folder_temp = pm.mel.eval("SaveSceneAs;")
-    folder_temp = os.path.dirname(pm.sceneName())
-    if not folder_temp:
+def _curveShapes(ctrl):
+    return [shape for shape in (cmds.listRelatives(
+        ctrl, shapes=True, noIntermediate=True, type="nurbsCurve",
+        fullPath=True) or []) if "Orig" not in shape.rsplit("|", 1)[-1]]
+
+
+def _selectedCurveControls():
+    """Return None for no selection; [] means selection without controllers."""
+    selection = cmds.ls(selection=True, long=True) or []
+    if not selection:
+        return None
+    controls = []
+    for item in selection:
+        node = item.split(".", 1)[0]
+        nodeType = cmds.nodeType(node)
+        if nodeType == "nurbsCurve":
+            node = (cmds.listRelatives(node, parent=True, fullPath=True) or [None])[0]
+        elif nodeType != "transform":
+            continue
+        if node and node not in controls:
+            controls.append(node)
+    return controls
+
+
+def _curveFn(shape):
+    selection = om.MSelectionList()
+    selection.add(shape)
+    return om.MFnNurbsCurve(selection.getDagPath(0))
+
+
+def _curveDisplay(node):
+    data = {attr: cmds.getAttr(node + "." + attr) for attr in
+            ("overrideEnabled", "overrideRGBColors", "visibility")}
+    attrs = ("overrideColorR", "overrideColorG", "overrideColorB") if data[
+        "overrideRGBColors"] else ("overrideColor",)
+    for attr in attrs:
+        data[attr] = cmds.getAttr(node + "." + attr)
+    return data
+
+
+def _applyCurveDisplay(node, data):
+    for attr in ("overrideEnabled", "overrideRGBColors", "overrideColor",
+                 "overrideColorR", "overrideColorG", "overrideColorB", "visibility"):
+        plug = node + "." + attr
+        if attr in data and cmds.objExists(plug) and cmds.getAttr(plug, settable=True):
+            cmds.setAttr(plug, data[attr])
+
+
+def QuickExportCurve(data, *arr):
+    controls = _selectedCurveControls()
+    if controls is None:
+        controls = []
+        for shape in cmds.ls(type="nurbsCurve", long=True) or []:
+            parent = (cmds.listRelatives(shape, parent=True, fullPath=True) or [None])[0]
+            if parent and parent not in controls:
+                controls.append(parent)
+
+    records = {}
+    for ctrl in controls:
+        shapes = _curveShapes(ctrl)
+        if not shapes:
+            continue
+        record = _curveDisplay(ctrl)
+        record["curveData"] = {}
+        for shape in shapes:
+            fn = _curveFn(shape)
+            shapeData = _curveDisplay(shape)
+            shapeData.update({
+                "degree": fn.degree,
+                "form": int(fn.form),
+                "knots": [float(k) for k in fn.knots()],
+                "pointData": {"controlPoints[{}]".format(i): [p.x, p.y, p.z]
+                              for i, p in enumerate(fn.cvPositions(om.MSpace.kObject))},
+            })
+            record["curveData"][shape.rsplit("|", 1)[-1]] = shapeData
+        records[ctrl] = record
+
+    if not records:
+        cmds.warning("ControlShape Export: no curve controllers in selection.")
         return
-    data_temp = {}
-    selection = cmds.ls(selection=True, long=True)
-    allAsCtrl = []
-    if selection:
-        for obj in selection:
-            if cmds.nodeType(obj) == "transform":
-                if cmds.listRelatives(obj,children=True,type="nurbsCurve"):
-                    if obj not in allAsCtrl:
-                        allAsCtrl.append(obj)
-
-    else:
-        allAsCtrlTemp = cmds.ls( type="nurbsCurve",ap=True)
-        for curve in allAsCtrlTemp:
-            transformNode = cmds.listRelatives(curve,parent=True,pa=True)[0]
-            if transformNode not in allAsCtrl:
-                allAsCtrl.append(transformNode)
-
-    # Export
-    for ctrl in allAsCtrl:
-        data_temp[ctrl] = {}
-        data_temp[ctrl]["overrideEnabled"] = cmds.getAttr(ctrl + ".overrideEnabled")
-        data_temp[ctrl]["overrideRGBColors"] = cmds.getAttr(ctrl + ".overrideRGBColors")
-        data_temp[ctrl]["visibility"] = cmds.getAttr(ctrl + ".visibility")
-        if data_temp[ctrl]["overrideRGBColors"] == 1:
-            data_temp[ctrl]["overrideColorR"] = cmds.getAttr(ctrl + ".drawOverride.overrideColorR")
-            data_temp[ctrl]["overrideColorG"] = cmds.getAttr(ctrl + ".drawOverride.overrideColorG")
-            data_temp[ctrl]["overrideColorB"] = cmds.getAttr(ctrl + ".drawOverride.overrideColorB")
-        else:
-            data_temp[ctrl]["overrideColor"] = cmds.getAttr(ctrl + ".overrideColor")
-
-        # Curve shapes
-        curveShapes = cmds.listRelatives(ctrl,children=True,type="nurbsCurve",pa=True)
-        if curveShapes:
-            curveData = {}
-            for curveChild in curveShapes:
-                if "Orig" in curveChild:
-                    continue
-                curveChildName = curveChild.split("|")[-1]
-                curveData[curveChildName] = {}
-
-                # Curve attributes
-                curveData[curveChildName]["degree"] = cmds.getAttr(curveChild + ".degree")
-                curveData[curveChildName]["form"] = cmds.getAttr(curveChild + ".form")
+    filePath = os.path.join(data["sceneDataPath"], "dataCurveShape.json")
+    NLTA_General.writeJsonFile(filePath, records)
+    print("[ControlShape] Exported {} controllers: {}".format(len(records), filePath))
+    return filePath
 
 
-                # CV positions
-                pointData = {}
-                points = cmds.ls(curveChild + ".controlPoints[*]",flatten=True)
-                for point in points:
-                    if not cmds.objExists(point):
-                        continue
-                    pointName = point.split("|")[-1]
-                    pointName = pointName.split(".")[-1]
-                    pointData[pointName] = cmds.xform(point,q=True,os=True,t=True)
-                curveData[curveChildName]["pointData"] = pointData
+def _curvePoints(data):
+    return [value for key, value in sorted(
+        data.get("pointData", {}).items(),
+        key=lambda item: int(item[0].rsplit("[", 1)[1].rstrip("]")))]
 
 
-                # Curve information
-                sel = om.MSelectionList()
-                sel.add(curveChild)
-                dagPath = sel.getDagPath(0)
-                fnCurve = om.MFnNurbsCurve(dagPath)
-                curveData[curveChildName]["degree"] = fnCurve.degree
-                curveData[curveChildName]["form"] = int(fnCurve.form)
-                knots = fnCurve.knots()
-                curveData[curveChildName]["knots"] = [float(knot) for knot in knots]
-
-                # Curve display attributes
-                curveData[curveChildName]["overrideEnabled"] = cmds.getAttr(curveChild + ".overrideEnabled")
-                curveData[curveChildName]["overrideRGBColors"] = cmds.getAttr(curveChild + ".overrideRGBColors")
-                curveData[curveChildName]["visibility"] = cmds.getAttr(curveChild + ".visibility")
-                if curveData[curveChildName]["overrideRGBColors"] == 1:
-                    curveData[curveChildName]["overrideColorR"] = cmds.getAttr(curveChild + ".drawOverride.overrideColorR")
-                    curveData[curveChildName]["overrideColorG"] = cmds.getAttr(curveChild + ".drawOverride.overrideColorG")
-                    curveData[curveChildName]["overrideColorB"] = cmds.getAttr(curveChild + ".drawOverride.overrideColorB")
-                else:
-                    curveData[curveChildName]["overrideColor"] = cmds.getAttr(curveChild + ".overrideColor")
-            data_temp[ctrl]["curveData"] = curveData
+def _curveStructureMatches(shape, data):
+    fn = _curveFn(shape)
+    if (fn.numCVs != len(_curvePoints(data)) or fn.degree != data.get("degree")
+            or int(fn.form) != data.get("form")):
+        return False
+    saved = data.get("knots")
+    if saved is None:
+        return True
+    current = list(fn.knots())
+    return len(current) == len(saved) and all(
+        abs(a-b) <= 1e-8 for a, b in zip(current, saved))
 
 
-        # Special data
-        if ctrl == "HipSwinger_M":
-            offsetGroup = cmds.listRelatives(ctrl,parent=True)[0]
-            data_temp[ctrl]["translate"] = (
-                cmds.getAttr(offsetGroup + ".translateX"),
-                cmds.getAttr(offsetGroup + ".translateY"),
-                cmds.getAttr(offsetGroup + ".translateZ")
-            )
-
-    # Save JSON
-    file_path = data["sceneDataPath"]+ "dataCurveShape.json"
-    NLTA_General.writeJsonFile(file_path,data_temp)
-    print("Url export: " + file_path)
+def _curveConnections(shape, incoming):
+    plugs = cmds.listConnections(shape, source=incoming, destination=not incoming,
+                                plugs=True, connections=True) or []
+    return [(plugs[i].split(".", 1)[1], plugs[i+1])
+            for i in range(0, len(plugs), 2)]
 
 
-def RebuildCurveShape(ctrl, curveChild, curveData):
-    pointData = curveData.get("pointData", {})
-    if not pointData:
-        return None
+def RebuildCurveShape(ctrl, curveChild, curveData, oldShape=None):
+    """Create the exact saved curve; retain the old shape if reconnection fails."""
+    points = _curvePoints(curveData)
+    degree = int(curveData["degree"])
+    form = int(curveData["form"])
+    knots = curveData.get("knots")
+    if len(points) < degree + 1 or not knots:
+        raise RuntimeError("Curve rebuild requires saved CVs and knots: " + curveChild)
+    if oldShape is None:
+        candidate = ctrl + "|" + curveChild
+        if cmds.objExists(candidate):
+            oldShape = candidate
 
-    # Get curve information
-    degree = curveData.get("degree", 3)
-    form = curveData.get("form", 0)
-    knots = curveData.get("knots", [])
+    incoming = _curveConnections(oldShape, True) if oldShape else []
+    outgoing = _curveConnections(oldShape, False) if oldShape else []
+    if any(attr == "create" for attr, plug in incoming):
+        raise RuntimeError("Curve geometry is driven by an incoming connection: " + oldShape)
 
-    # Get CV positions
-    points = []
-    sortedPoints = sorted(pointData.items(),key=lambda x: int(x[0].split("[")[-1].split("]")[0]))
-    for pointName, position in sortedPoints:
-        points.append(position)
-    if len(points) < degree + 1:
-        print("Cannot rebuild curve '{}': not enough CVs.".format(curveChild))
-        return None
-
-
-    # Create temporary curve
-    tempCurve = None
+    temp = cmds.createNode("transform", name="NLTA_CurveImport#")
+    newShape = None
+    moved = []
+    committed = False
     try:
-        tempCurve = cmds.curve(degree=degree,point=points,name=ctrl + "_TempCurve")
-        tempShape = cmds.listRelatives( tempCurve,shapes=True,fullPath=True)[0]
+        selection = om.MSelectionList()
+        selection.add(temp)
+        parent = selection.getDagPath(0).node()
+        cvs = [om.MPoint(*point) for point in points]
+        om.MFnNurbsCurve().create(cvs, list(knots), degree, form, False, False, parent)
+        tempShape = cmds.listRelatives(temp, shapes=True, fullPath=True,
+                                       type="nurbsCurve")[0]
+        newShape = cmds.parent(tempShape, ctrl, shape=True, relative=True)[0]
+        newShape = cmds.ls(newShape, long=True)[0]
 
-        # Try to restore form
-        if form != 0:
-            try:
-                cmds.setAttr(tempShape + ".form",form)
-            except:
-                pass
-
-        # Replace old shape
-        oldShapePath = ctrl + "|" + curveChild
-        if cmds.objExists(oldShapePath):
-            cmds.delete(oldShapePath)
-
-        # Parent new shape under controller
-        newShape = cmds.parent(tempShape,ctrl,shape=True,relative=True)[0]
-
-        # Rename shape to original name
-        newShape = cmds.rename(newShape,curveChild)
-
-        # Restore curve attributes
-        try:
-            cmds.setAttr(newShape + ".overrideEnabled",curveData["overrideEnabled"])
-        except:
-            pass
-
-        try:
-            cmds.setAttr(newShape + ".overrideRGBColors",curveData["overrideRGBColors"])
-        except:
-            pass
-
-        try:
-            cmds.setAttr(newShape + ".visibility",curveData["visibility"])
-        except:
-            pass
-
-        if curveData.get("overrideRGBColors") == 1:
-            try:
-                cmds.setAttr(newShape + ".drawOverride.overrideColorR",curveData["overrideColorR"])
-                cmds.setAttr(newShape + ".drawOverride.overrideColorG",curveData["overrideColorG"])
-                cmds.setAttr(newShape + ".drawOverride.overrideColorB",curveData["overrideColorB"])
-            except:
-                pass
-        else:
-            try:
-                cmds.setAttr(newShape + ".overrideColor",curveData["overrideColor"])
-            except:
-                pass
-        return newShape
-
+        # Connect to the replacement before removing the original.
+        for attr, other in incoming:
+            cmds.connectAttr(other, newShape + "." + attr, force=True)
+        for attr, other in outgoing:
+            cmds.connectAttr(newShape + "." + attr, other, force=True)
+            moved.append((attr, other))
+        _applyCurveDisplay(newShape, curveData)
+        if oldShape:
+            cmds.delete(oldShape)
+        committed = True
+        newShape = cmds.rename(newShape, curveChild)
+        return cmds.ls(newShape, long=True)[0]
     finally:
-        if tempCurve and cmds.objExists(tempCurve):
-            cmds.delete(tempCurve)
-
-
-def QuickImportCurve(data,*arr):
-    folderTemp = os.path.dirname(pm.sceneName())
-    if not folderTemp:
-        folderTemp = pm.mel.eval("SaveSceneAs;")
-    filePath = data["sceneDataPath"] + "dataCurveShape.json"
-
-    if not os.path.exists(filePath):
-        print("Curve data not found: {}".format(filePath))
-        return
-
-    dataTemp = NLTA_General.readJsonFile(filePath)
-    if not dataTemp:
-        return
-
-    # Controllers
-    selection = cmds.ls(selection=True,long=True)
-    if selection:
-        ctrls = selection
-    else:
-        ctrls = list(dataTemp.keys())
-
-
-    # Import
-    for ctrl in ctrls:
-        if ctrl not in dataTemp:
-            continue
-        if not cmds.objExists(ctrl):
-            continue
-        ctrlData = dataTemp[ctrl]
-        try:
-            cmds.setAttr(ctrl + ".overrideEnabled",ctrlData["overrideEnabled"])
-            cmds.setAttr(ctrl + ".overrideRGBColors",ctrlData["overrideRGBColors"])
-        except:
-            pass
-
-        try:
-            cmds.setAttr(ctrl + ".visibility",ctrlData["visibility"])
-        except:
-            pass
-
-        if ctrlData.get("overrideRGBColors") == 1:
+        if not committed and newShape:
             try:
-                cmds.setAttr(ctrl + ".drawOverride.overrideColorR",ctrlData["overrideColorR"])
-                cmds.setAttr(ctrl + ".drawOverride.overrideColorG",ctrlData["overrideColorG"])
-                cmds.setAttr(ctrl + ".drawOverride.overrideColorB",ctrlData["overrideColorB"])
-            except:
-                pass
-        else:
-            try:
-                cmds.setAttr(ctrl + ".overrideColor",ctrlData["overrideColor"])
-            except:
-                pass
+                for attr, other in reversed(moved):
+                    cmds.connectAttr(oldShape + "." + attr, other, force=True)
+            finally:
+                if cmds.objExists(newShape):
+                    cmds.delete(newShape)
+        if cmds.objExists(temp):
+            cmds.delete(temp)
 
 
-        # Curve data
-        curveData = ctrlData.get("curveData",{})
+def _resolveCurveControl(saved):
+    exact = cmds.ls(saved, long=True, type="transform") or []
+    if len(exact) == 1:
+        return exact[0]
+    leaf = saved.rsplit("|", 1)[-1]
+    matches = cmds.ls(leaf, long=True, type="transform") or []
+    return matches[0] if len(matches) == 1 else None
 
-        if not curveData:
+
+def _matchCurveShapes(ctrl, saved):
+    """Prefer exact names; only pair an unambiguous renamed shape."""
+    existing = {shape.rsplit("|", 1)[-1]: shape for shape in _curveShapes(ctrl)}
+    pairs = {name: existing.pop(name) for name in saved if name in existing}
+    remaining = [name for name in saved if name not in pairs]
+    # Resolve structurally identical candidates only when unique on both sides.
+    for name in list(remaining):
+        candidates = [key for key, path in existing.items()
+                      if _curveStructureMatches(path, saved[name])]
+        if len(candidates) != 1:
             continue
+        key = candidates[0]
+        if sum(_curveStructureMatches(existing[key], saved[n]) for n in remaining) != 1:
+            continue
+        pairs[name] = existing.pop(key)
+        remaining.remove(name)
+    if len(remaining) == 1 and len(existing) == 1:
+        pairs[remaining.pop()] = existing.popitem()[1]
+    if existing and remaining:
+        cmds.warning("ControlShape: ambiguous renamed shapes on " + ctrl +
+                     "; unmatched shapes were left unchanged.")
+        remaining = []
+    for name in remaining:
+        pairs[name] = None
+    return pairs
 
-        for curveChild, curveChildData in curveData.items():
-            curveChildPath = ctrl + "|" + curveChild
-            pointData = curveChildData.get("pointData",{})
 
-            # Shape exists?
-            if cmds.objExists(curveChildPath):
-                currentPoints = cmds.ls(curveChildPath + ".controlPoints[*]",flatten=True)
-                savedPoints = list(pointData.keys())
+def _importCurveData(filePath):
+    if not os.path.isfile(filePath):
+        cmds.warning("ControlShape data not found: " + filePath)
+        return 0
+    data = NLTA_General.readJsonFile(filePath)
+    if not isinstance(data, dict) or not data:
+        cmds.warning("ControlShape: no saved curve data in " + filePath)
+        return 0
 
-                # Same CV count
-                if len(currentPoints) == len(savedPoints):
-                    for point in savedPoints:
-                        pointPath = (curveChildPath+ "."+ point)
-                        if cmds.objExists(pointPath):
-                            try:
-                                cmds.xform(pointPath,os=True,translation=pointData[point])
-                            except:
-                                pass
+    selected = _selectedCurveControls()
+    allowed = None if selected is None else set(selected)
+    resolved = {}
+    for saved, record in data.items():
+        ctrl = _resolveCurveControl(saved)
+        if ctrl and (allowed is None or ctrl in allowed):
+            resolved.setdefault(ctrl, []).append((saved, record))
 
-                    # Restore curve attributes
-                    try:
-                        cmds.setAttr(curveChildPath + ".overrideEnabled",curveChildData["overrideEnabled"])
-                        cmds.setAttr(curveChildPath + ".overrideRGBColors",curveChildData["overrideRGBColors"])
-                    except:
-                        pass
-
-                    if curveChildData.get( "overrideRGBColors") == 1:
-                        try:
-                            cmds.setAttr(curveChildPath + ".drawOverride.overrideColorR",curveChildData["overrideColorR"])
-                            cmds.setAttr( curveChildPath + ".drawOverride.overrideColorG",curveChildData["overrideColorG"])
-                            cmds.setAttr(curveChildPath + ".drawOverride.overrideColorB",curveChildData["overrideColorB"])
-                        except:
-                            pass
+    count = 0
+    originalSelection = cmds.ls(selection=True, long=True) or []
+    try:
+        for ctrl, records in resolved.items():
+            if len(records) != 1:
+                cmds.warning("ControlShape: multiple saved controllers match " + ctrl)
+                continue
+            record = records[0][1]
+            shapes = record.get("curveData", {})
+            if not shapes:
+                continue
+            _applyCurveDisplay(ctrl, record)
+            for name, oldShape in _matchCurveShapes(ctrl, shapes).items():
+                shapeData = shapes[name]
+                try:
+                    if oldShape and _curveStructureMatches(oldShape, shapeData):
+                        for i, position in enumerate(_curvePoints(shapeData)):
+                            cmds.xform(oldShape + ".cv[{}]".format(i),
+                                       objectSpace=True, translation=position)
+                        _applyCurveDisplay(oldShape, shapeData)
                     else:
-                        try:
-                            cmds.setAttr(curveChildPath + ".overrideColor",curveChildData["overrideColor"])
-                        except:
-                            pass
+                        # Keep the live rig's renamed shape name when replacing it.
+                        targetName = oldShape.rsplit("|", 1)[-1] if oldShape else name
+                        print("[ControlShape] Rebuilding: " + ctrl + "|" + targetName)
+                        RebuildCurveShape(ctrl, targetName, shapeData, oldShape)
+                    count += 1
+                except (RuntimeError, ValueError, TypeError, KeyError) as exc:
+                    cmds.warning("ControlShape skipped {}|{}: {}".format(ctrl, name, exc))
+    finally:
+        if originalSelection:
+            cmds.select(originalSelection, replace=True)
+        else:
+            cmds.select(clear=True)
+    print("[ControlShape] Imported {} shapes from {}".format(count, filePath))
+    return count
 
-                # Different CV count
-                else:
-                    print("Rebuilding curve: {}".format(curveChildPath))
-                    RebuildCurveShape(ctrl,curveChild,curveChildData)
 
-            # Shape does not exist
-            else:
-                print("Curve shape not found, rebuilding: {}".format(curveChildPath))
-                RebuildCurveShape(ctrl,curveChild,curveChildData)
-    cmds.select(clear=True)
+def QuickImportCurve(data, *arr):
+    return _importCurveData(os.path.join(data["sceneDataPath"], "dataCurveShape.json"))
+
 
 def ImportCurveFromFile(*arr):
-    result = cmds.fileDialog2(fileMode=1,caption="Select Curve Shape JSON",fileFilter="JSON Files (*.json)")
-    if not result:
-        return
-    filePath = result[0]
-    dataTemp = NLTA_General.readJsonFile(filePath)
-    for ctrl in dataTemp:
-        if cmds.objExists(ctrl):
-            try:
-                cmds.setAttr(ctrl+".overrideEnabled",dataTemp[ctrl]["overrideEnabled"])
-                cmds.setAttr(ctrl+".overrideRGBColors",dataTemp[ctrl]["overrideRGBColors"])
-            except:pass
-            try:
-                cmds.setAttr(ctrl+".visibility",dataTemp[ctrl]["visibility"])
-            except:pass
-            if dataTemp[ctrl]["overrideRGBColors"] == 1:
-                cmds.setAttr(ctrl+".drawOverride.overrideColorR",dataTemp[ctrl]["overrideColorR"])
-                cmds.setAttr(ctrl+".drawOverride.overrideColorG",dataTemp[ctrl]["overrideColorG"])
-                cmds.setAttr(ctrl+".drawOverride.overrideColorB",dataTemp[ctrl]["overrideColorB"])
-            else:
-                try:
-                    cmds.setAttr(ctrl+".overrideColor",dataTemp[ctrl]["overrideColor"])
-                except:pass
-        if dataTemp[ctrl]["curveData"]:
-            for curveChild in dataTemp[ctrl]["curveData"]:
-                curveChildPath = ctrl+"|"+curveChild
-                if cmds.objExists(curveChildPath):
-                    curveChildData = dataTemp[ctrl]["curveData"][curveChild]
-                    try:                  
-                        cmds.setAttr(curveChildPath+".overrideEnabled",curveChildData["overrideEnabled"])
-                        cmds.setAttr(curveChildPath+".overrideRGBColors",curveChildData["overrideRGBColors"])
-                    except:pass
-                    try:
-                        cmds.setAttr(curveChildPath+".visibility",curveChildData["visibility"])
-                    except:pass
-                    if curveChildData["overrideRGBColors"] == True:
-                        cmds.setAttr(curveChildPath+".drawOverride.overrideColorR",curveChildData["overrideColorR"])
-                        cmds.setAttr(curveChildPath+".drawOverride.overrideColorG",curveChildData["overrideColorG"])
-                        cmds.setAttr(curveChildPath+".drawOverride.overrideColorB",curveChildData["overrideColorB"])
-                    else:
-                        try:
-                            cmds.setAttr(curveChildPath+".overrideColor",curveChildData["overrideColor"])
-                        except:pass
-                    for point in curveChildData["pointData"]:
-                        pointPath = curveChildPath+"."+point
-                        if cmds.objExists(pointPath):
-                            cmds.xform(pointPath,q=True,os=True,t=True)
-                            cmds.xform(pointPath,os=True, translation=curveChildData["pointData"][point])
-                            
+    result = cmds.fileDialog2(fileMode=1, caption="Select Curve Shape JSON",
+                              fileFilter="JSON Files (*.json)")
+    if result:
+        return _importCurveData(result[0])
