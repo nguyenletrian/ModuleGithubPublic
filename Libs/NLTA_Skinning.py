@@ -607,30 +607,31 @@ def addUnlockUp(*arr):
     SelectPaintInfluence(session["mesh"], parentJoint)
 
 def _PaintAfterVertexUnlock(mesh, joint):
-    """Only Unlock 2 / Unlock Affect explicitly leave vertex selection."""
+    """Use Maya's native Select -> Paint callback only for vertex unlocks."""
     context = "artAttrSkinContext"
-    # Paint Skin Select and Paint share one Maya context. Reinitialize when
-    # leaving a vertex selection instead of treating that context as ready.
-    if (not EnsurePaintContext(mesh)
-            or cmds.artAttrSkinPaintCtx(context, query=True, skinPaintMode=True) != 1
-            or cmds.selectMode(query=True, component=True)):
-        cmds.setToolTo("selectSuperContext")
+    if not EnsurePaintContext(mesh):
         cmds.selectMode(object=True)
         cmds.select(mesh, replace=True)
         mel.eval("ArtPaintSkinWeightsTool;")
-    else:
-        cmds.select(mesh, replace=True)
-    if not cmds.artAttrSkinPaintCtx(context, exists=True):
+    if not EnsurePaintContext(mesh):
         cmds.warning("NLTA: Paint Skin Weights context did not initialize.")
         return False
-    cmds.artAttrSkinPaintCtx(context, edit=True, skinPaintMode=1)
-    result = SelectPaintInfluence(mesh, joint)
-    # Native influence callbacks can change the submode. Set Paint last.
-    cmds.artAttrSkinPaintCtx(context, edit=True, skinPaintMode=1)
-    if (cmds.currentCtx() != context
-            or cmds.artAttrSkinPaintCtx(context, query=True, skinPaintMode=True) != 1):
-        cmds.warning("NLTA: unable to leave vertex selection for Paint Skin.")
+
+    # The native Paint radio button runs this MEL procedure, not merely
+    # artAttrSkinPaintCtx -e -skinPaintMode 1. It also updates selection
+    # state, Artisan feedback and the Tool Settings controls.
+    try:
+        if not mel.eval('exists "artAttrSkinSetPaintMode"'):
+            mel.eval('source "artAttrSkinProperties.mel";')
+        mel.eval("artAttrSkinSetPaintMode 1;")
+    except RuntimeError as exc:
+        cmds.warning("NLTA: native Paint mode callback failed: {}".format(exc))
         return False
+
+    result = SelectPaintInfluence(mesh, joint)
+    if cmds.artAttrSkinPaintCtx(context, query=True, skinPaintMode=True) != 1:
+        mel.eval("artAttrSkinSetPaintMode 1;")
+    print("[NLTA] Vertex Unlock: native Paint mode applied.")
     return result
 
 
