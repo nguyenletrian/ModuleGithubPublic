@@ -96,3 +96,5 @@ Open the AS Support Shelf button. Facial Guide provides Export and Import of
 for UI settings synchronization. Import refuses to replace an existing guide;
 use a compatible model name and topology. External connections are not exported.
 Re-run the latest AutoInstall once to add the new Shelf button to an existing installation.
+
+AS Support synchronizes the Face skinCluster and HeadJoint on both export and import. It reuses the actual existing Face skinCluster without renaming or rebinding it. If none exists, it binds the Face to the saved HeadJoint (or Head_M if unspecified) using the saved skinCluster name. A missing joint, Face, or conflicting name requires correction; existing unrelated nodes are not renamed. New binds are not a skin-weight transfer.

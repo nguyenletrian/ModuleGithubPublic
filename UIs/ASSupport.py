@@ -34,6 +34,92 @@ def _path(filePath):
     return path
 
 
+def _readString(guide, attr):
+    if not cmds.attributeQuery(attr, node=guide, exists=True):
+        return ""
+    return (cmds.getAttr(guide + "." + attr) or "").strip()
+
+
+def _writeString(guide, attr, value):
+    if not cmds.attributeQuery(attr, node=guide, exists=True):
+        cmds.addAttr(guide, longName=attr, dataType="string")
+    cmds.setAttr(guide + "." + attr, value, type="string")
+
+
+def _findUnique(name, nodeType):
+    if not name:
+        return None
+    matches = cmds.ls(name, long=True, type=nodeType) or []
+    if len(matches) > 1:
+        raise RuntimeError("Ambiguous AS " + nodeType + ": " + name)
+    return matches[0] if matches else None
+
+
+def syncFacialSkinCluster(guide=None):
+    """Resolve the actual Face deformer, or bind using the saved AS name."""
+    guide = guide or _guide()
+    if not guide:
+        raise RuntimeError("FaceFitSkeleton not found.")
+    faceName = _readString(guide, "Face")
+    savedSkin = _readString(guide, "SkinCluster")
+    savedHead = _readString(guide, "HeadJoint")
+    if not faceName:
+        raise RuntimeError("Face is not defined in FaceFitSkeleton.")
+    face = _findUnique(faceName, "transform")
+    if not face:
+        raise RuntimeError("AS Face object not found: " + faceName)
+    shapes = cmds.listRelatives(face, shapes=True, noIntermediate=True,
+                               fullPath=True) or []
+    if not any(cmds.nodeType(shape) in ("mesh", "nurbsSurface") for shape in shapes):
+        raise RuntimeError("AS Face has no renderable mesh or NURBS surface: " + faceName)
+
+    # Match asChooseInput: inspect the selected Face's own deformation history.
+    history = cmds.listHistory(face, pruneDagObjects=True, interestLevel=2) or []
+    skins = list(dict.fromkeys(node for node in history
+                              if cmds.nodeType(node) == "skinCluster"))
+    head = _findUnique(savedHead or "Head_M", "joint")
+    if skins:
+        # Keep the saved deformer when it still belongs to this face;
+        # otherwise follow AS and use the last skinCluster in history.
+        skin = savedSkin if savedSkin in skins else skins[-1]
+        if len(skins) > 1 and savedSkin not in skins:
+            cmds.warning("[AS Support] Multiple Face skinClusters; using " + skin)
+        influences = cmds.skinCluster(skin, query=True, influence=True) or []
+        influencePaths = set(cmds.ls(influences, long=True, type="joint") or [])
+        if head not in influencePaths:
+            fallback = _findUnique("Head_M", "joint")
+            if fallback and fallback in influencePaths:
+                head = fallback
+            else:
+                raise RuntimeError("Saved Head Joint is not an influence of " + skin +
+                                   ". Choose the correct Head Joint in AS.")
+    else:
+        if not head:
+            raise RuntimeError("Head Joint not found: " + (savedHead or "Head_M") +
+                               ". Cannot create facial skinCluster.")
+        desired = savedSkin or "skinCluster1"
+        if cmds.objExists(desired):
+            raise RuntimeError("Cannot create skinCluster named " + desired +
+                               ": that name is already used by another node.")
+        skin = cmds.skinCluster(head, face, name=desired,
+                                toSelectedBones=True, maximumInfluences=1,
+                                dropoffRate=4.0, normalizeWeights=1)[0]
+        print("[AS Support] Created facial skinCluster: " + skin)
+
+    # Persist names in the guide; asFaceUpdateInfo 1 reads these into AS UI.
+    headName = head.rsplit("|", 1)[-1]
+    if len(cmds.ls(headName, long=True, type="joint") or []) != 1:
+        headName = head
+    _writeString(guide, "SkinCluster", skin)
+    _writeString(guide, "HeadJoint", headName)
+    if cmds.columnLayout("asColumnLayout", exists=True):
+        _asCall("asFaceUpdateInfo 1")
+        _asCall("asUpdateButtonEnables")
+    print("[AS Support] Face: {} | SkinCluster: {} | Head Joint: {}".format(
+        faceName, skin, headName))
+    return skin
+
+
 def exportFacialGuide(filePath=None):
     path = _path(filePath)
     guide = _guide()
@@ -43,6 +129,7 @@ def exportFacialGuide(filePath=None):
     try:
         if cmds.columnLayout("asColumnLayout", exists=True):
             _asCall("asFaceUpdateInfo 0")
+        syncFacialSkinCluster(guide)
         cmds.select(guide, replace=True)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         cmds.file(path, force=True, type="mayaAscii", options="v=0;",
@@ -91,9 +178,7 @@ def importFacialGuide(filePath=None):
         if not _asCall("asLockAttr FaceGroup 1 1 1 0"):
             cmds.warning("[AS Support] Load AdvancedSkeleton to refresh its guide UI.")
         _asCall("asLockAttr FaceFitSkeleton 1 1 1 0")
-        if cmds.columnLayout("asColumnLayout", exists=True):
-            _asCall("asFaceUpdateInfo 1")
-            _asCall("asUpdateButtonEnables")
+        syncFacialSkinCluster(guide)
     finally:
         cmds.namespace(setNamespace=previousNamespace)
         cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
