@@ -46,6 +46,16 @@ def animation_files(path):
     return [path]
 
 
+def selected_animation_files(path, excluded=()):
+    """All supported clips except explicitly unchecked filenames."""
+    files = animation_files(path)
+    if not os.path.isdir(os.path.abspath(os.path.expanduser(str(path).strip()))):
+        return files
+    names = {str(name).casefold() for name in (excluded or ())}
+    return [file_path for file_path in files
+            if os.path.basename(file_path).casefold() not in names]
+
+
 def ensure_file(path):
     files = animation_files(path)
     if len(files) != 1 or os.path.isdir(path):

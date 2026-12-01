@@ -23,8 +23,12 @@ def Run(settings, context):
 
     # Per-module Run can be used without the main batch runner.
     source = context.get("old_animations_path") or settings.get("animation", "")
-    files = rt.animation_files(source)
+    files = rt.selected_animation_files(source, context.get("old_animations_excluded", []))
+    if not files:
+        raise ValueError("No animation files are checked in Old Animations.")
     clip = context.get("animation_path_override") or files[0]
+    if clip not in files:
+        raise ValueError("The requested animation file is unchecked: " + str(clip))
     namespace = (context.get("reference_namespaces") or {}).get(
         "old_animations") or rt.CLIP_NS
     rt.load_asset(clip, namespace,

@@ -196,6 +196,7 @@ def _general_defaults():
         "new_path": "", "new_namespace": rt.NEW_NS, "new_load_mode": "Import",
         "old_animations_path": "", "old_animations_mode": "File",
         "old_animations_namespace": rt.OLD_NS, "old_animations_load_mode": "Import",
+        "old_animations_excluded": [],
         "reference_pose_path": "", "reference_pose_namespace": "RT_REF_POSE",
         "reference_pose_load_mode": "Import",
         "output_folder": "",
@@ -222,6 +223,8 @@ def _normalize_general(data):
                 folder = (path_key == "old_animations_path" and
                           str(defaults["old_animations_mode"]).title() == "Folder")
                 defaults[ns_key] = "" if folder else rt.filename_namespace(path, fallback)
+        defaults["old_animations_excluded"] = _normalize_apply_files(
+            defaults.get("old_animations_excluded"))
         for key in ("new_load_mode", "old_animations_load_mode", "reference_pose_load_mode"):
             defaults[key] = str(defaults.get(key) or "Import").strip().title()
     return defaults
@@ -234,10 +237,12 @@ def _effective_general(settings, clip=None):
         source = data["old_animations_path"]
         if not clip and os.path.isdir(source):
             try:
-                clip = rt.animation_files(source)[0]
+                clips = rt.selected_animation_files(source, data["old_animations_excluded"])
+                clip = clips[0] if clips else None
             except ValueError:
                 pass
-        data["old_animations_namespace"] = rt.filename_namespace(clip or source, rt.OLD_NS)
+        data["old_animations_namespace"] = rt.filename_namespace(
+            clip or (source if str(data["old_animations_mode"]).title() != "Folder" else ""), rt.OLD_NS)
     return data
 
 
@@ -283,6 +288,7 @@ def _general_context(settings, context):
         "old_animations_path": files["old_animations"]["path"],
         "old_animations_mode": mode,
         "old_animations_load_mode": data["old_animations_load_mode"],
+        "old_animations_excluded": list(data["old_animations_excluded"]) if mode == "Folder" else [],
         "new_load_mode": data["new_load_mode"],
         "reference_pose_load_mode": data["reference_pose_load_mode"],
         "reference_pose_path": files["reference_pose"]["path"],
@@ -2874,6 +2880,113 @@ def _update_filename_namespace(path_key, path):
         field.setText(rt.filename_namespace(path, fallback))
 
 
+def _animation_folder_key(path):
+    return os.path.normcase(os.path.abspath(os.path.expanduser(path))) if path else ""
+
+
+def _folder_exclusions():
+    listing = UIs.get("animation_file_list")
+    if listing is None:
+        return []
+    return [listing.item(i).text() for i in range(listing.count())
+            if listing.item(i).checkState() != QtCore.Qt.Checked]
+
+
+def _update_animation_count(*args):
+    listing = UIs.get("animation_file_list")
+    label = UIs.get("animation_file_count")
+    if listing is None or label is None:
+        return
+    total = listing.count()
+    checked = total - len(_folder_exclusions())
+    label.setText("{} / {} selected".format(checked, total))
+    _queue_save()
+
+
+def _set_all_animation_checks(checked):
+    listing = UIs["animation_file_list"]
+    blocked = listing.blockSignals(True)
+    try:
+        state = QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked
+        for index in range(listing.count()):
+            listing.item(index).setCheckState(state)
+    finally:
+        listing.blockSignals(blocked)
+    _update_animation_count()
+
+
+def _refresh_animation_files(*args, excluded=None, restoring=False):
+    """Refresh only the selected folder, preserving unchecked names on refresh."""
+    if UIs.get("building") and not restoring:
+        return
+    panel = UIs.get("animation_file_panel")
+    if panel is None:
+        return
+    mode = UIs.get("general_mode")
+    field = UIs.get("general_fields", {}).get("old_animations_path")
+    folder_mode = mode is not None and mode.currentText() == "Folder"
+    panel.setVisible(folder_mode)
+    listing = UIs["animation_file_list"]
+    path = field.text().strip() if field is not None and folder_mode else ""
+    folder_key = _animation_folder_key(path)
+    same_folder = folder_key == UIs.get("animation_list_folder")
+    if excluded is None:
+        excluded = _folder_exclusions() if same_folder else []
+    excluded = {name.casefold() for name in excluded}
+    UIs["animation_list_folder"] = folder_key
+    blocked = listing.blockSignals(True)
+    try:
+        listing.clear()
+        if folder_mode and os.path.isdir(path):
+            try:
+                files = rt.animation_files(path)
+            except (ValueError, OSError):
+                files = []
+            for file_path in files:
+                name = _animation_filename(file_path)
+                item = QtWidgets.QListWidgetItem(name)
+                item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+                item.setCheckState(QtCore.Qt.Unchecked if name.casefold() in excluded
+                                   else QtCore.Qt.Checked)
+                item.setToolTip(file_path)
+                listing.addItem(item)
+    finally:
+        listing.blockSignals(blocked)
+    _update_animation_count()
+    if not UIs.get("building"):
+        _fit_form_to_contents()
+
+
+def _build_animation_file_list(layout):
+    panel = QtWidgets.QWidget()
+    box = QtWidgets.QVBoxLayout(panel)
+    box.setContentsMargins(0, 0, 0, 0)
+    box.setSpacing(3)
+    row = QtWidgets.QHBoxLayout()
+    row.addWidget(QtWidgets.QLabel("Animation Files"))
+    row.addStretch(1)
+    count = QtWidgets.QLabel("0 / 0 selected")
+    row.addWidget(count)
+    for title, callback in (
+        ("All", lambda checked=False: _set_all_animation_checks(True)),
+        ("None", lambda checked=False: _set_all_animation_checks(False)),
+        ("Refresh", _refresh_animation_files),
+    ):
+        button = QtWidgets.QPushButton(title)
+        button.clicked.connect(callback)
+        row.addWidget(button)
+    box.addLayout(row)
+    listing = QtWidgets.QListWidget()
+    listing.setFixedHeight(125)
+    listing.setAlternatingRowColors(True)
+    listing.itemChanged.connect(_update_animation_count)
+    box.addWidget(listing)
+    UIs.update({"animation_file_panel": panel, "animation_file_list": listing,
+                "animation_file_count": count, "animation_list_folder": ""})
+    layout.addWidget(panel)
+    panel.hide()
+
+
 def _build_general_form(parent):
     """Create scene-level fields above the scrollable module list."""
     section = QtWidgets.QGroupBox("General Settings")
@@ -2939,7 +3052,7 @@ def _build_general_form(parent):
             if kind == "animation_source":
                 mode = QtWidgets.QComboBox()
                 mode.addItems(["File", "Folder"])
-                mode.setToolTip("File: one animation. Folder: all valid clips.")
+                mode.setToolTip("File: one animation. Folder: checked animation files.")
                 line.addWidget(mode)
                 UIs["general_mode"] = mode
                 mode.currentIndexChanged.connect(
@@ -2964,6 +3077,11 @@ def _build_general_form(parent):
                 line.addWidget(button)
             layout.addLayout(line)
             UIs["general_fields"][key] = field
+        if title == "Old Animations":
+            _build_animation_file_list(layout)
+            UIs["general_fields"]["old_animations_path"].textChanged.connect(
+                _refresh_animation_files)
+            UIs["general_mode"].currentIndexChanged.connect(_refresh_animation_files)
         section_layout.addWidget(group)
     parent.addWidget(section)
     _set_general_form()
@@ -2979,6 +3097,8 @@ def _general_from_form():
         values["old_animations_mode"] = mode.currentText()
     values.update({key: widget.currentText()
                    for key, widget in UIs.get("general_load_modes", {}).items()})
+    if values.get("old_animations_mode") == "Folder":
+        values["old_animations_excluded"] = _folder_exclusions()
     return _normalize_general(values)
 
 
@@ -3001,6 +3121,7 @@ def _set_general_form():
                                      general["old_animations_mode"] == "Folder" else "Auto: filename")
         for key, widget in UIs.get("general_load_modes", {}).items():
             widget.setCurrentText(general[key])
+        _refresh_animation_files(excluded=general["old_animations_excluded"], restoring=True)
     finally:
         UIs["building"] = prior
 
@@ -3429,7 +3550,11 @@ def _run_step(item, context):
         if not clip and context.get("old_animations_mode") == "File":
             clip = context.get("old_animations_path")
         if not clip and item["kind"] == "Animation":
-            clip = rt.animation_files(context.get("old_animations_path") or "")[0]
+            clips = rt.selected_animation_files(context.get("old_animations_path") or "",
+                                                context.get("old_animations_excluded", []))
+            if not clips:
+                raise ValueError("No animation files are checked.")
+            clip = clips[0]
         if not _applies_to_clip(item, clip):
             _status("Skip {}: {}".format(item["name"], _animation_filename(clip) or "No active animation file; load an animation first"))
             return None
@@ -3640,7 +3765,20 @@ def _run_retarget(*args):
             raise ValueError("Old Animations File must be an existing file.")
         if mode == "Folder" and not os.path.isdir(source):
             raise ValueError("Old Animations Folder must be an existing folder.")
-        clips = rt.animation_files(source)
+        # The saved profile still controls modules and asset paths. Checkbox
+        # changes for that same folder apply immediately, without another Save.
+        live = _general_from_form()
+        if UIs.get("general_fields") and (mode == "Folder" or live["old_animations_mode"] == "Folder"):
+            if (mode != live["old_animations_mode"] or
+                    _animation_folder_key(source) != _animation_folder_key(live["old_animations_path"])):
+                raise ValueError("Save the changed Old Animations source before Run Retarget.")
+            if mode == "Folder":
+                general["old_animations_excluded"] = live["old_animations_excluded"]
+        clips = rt.selected_animation_files(source, general["old_animations_excluded"]
+                                            if mode == "Folder" else [])
+        if not clips:
+            raise ValueError("No animation files are checked in Old Animations.")
+        _status("Selected animation files: {}".format(len(clips)))
         # Validate the actual pipeline of each clip before changing the scene.
         steps = [_read_instance(item) for item in manifest if any(_applies_to_clip(item, clip) for clip in clips)]
         plans = [_validate_sequence(True, steps, clip=clip) for clip in clips]
@@ -3802,7 +3940,7 @@ def CreateUI(data):
         elif label == "Run Retarget":
             button.setObjectName("RetargetRun")
             button.setToolTip(
-                "Process the selected animation file or every file in the "
+                "Process the selected animation file or checked files in the "
                 "Old Animations folder, then save outputs when enabled.")
         button.clicked.connect(function)
         action_row.addWidget(
