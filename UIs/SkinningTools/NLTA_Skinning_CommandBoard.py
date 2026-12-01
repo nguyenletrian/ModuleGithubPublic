@@ -1544,7 +1544,13 @@ class SkinningBoard(QtWidgets.QWidget):
         # the scene. Do not open Tool Settings or warn in that situation.
         if quiet and not NLTA_Skinning.EnsureSkinSession(warn=False):
             return False
-        return bool(ensure())
+        was_painting = cmds.currentCtx() == "artAttrSkinContext"
+        if not ensure():
+            return False
+        if not was_painting:
+            import NLTA_Brush
+            NLTA_Brush.loadUi()
+        return True
 
     def dispatch(self, action_id, callback):
         # Selection and file operations must not activate Paint Skin.
@@ -1555,8 +1561,10 @@ class SkinningBoard(QtWidgets.QWidget):
                          "files/io/Import Folder", "files/io/Quick Import"):
             return callback()
 
-        # Read joint/vertex/control selections BEFORE entering Paint Skin for
-        # operations that need them. Return to Paint Skin only afterward.
+        # Only enter Paint Skin for actions that actually require its context.
+        # Preserve the legacy return-to-paint behavior when the artist was
+        # already using Paint Skin, but never enter it after unrelated actions.
+        was_painting = cmds.currentCtx() == "artAttrSkinContext"
         needs_paint = (
             action_id.startswith("weight/increment/") or
             action_id == "weight/switch/S Brush" or
@@ -1580,7 +1588,7 @@ class SkinningBoard(QtWidgets.QWidget):
             if run_callback:
                 # Use only the Artisan paint context: never launch native
                 # ArtPaintSkinWeightsToolOptions or the Tool Settings window.
-                if cmds.currentCtx() != "artAttrSkinContext":
+                if was_painting and cmds.currentCtx() != "artAttrSkinContext":
                     self.activate_paint(quiet=True)
                 if action_id.startswith(("paint/locks/", "skin/bind/")):
                     self.influences.refresh()
@@ -1814,12 +1822,8 @@ def _fit_board_height(board):
 def OpenWindow(tools, uis):
     """Reusable floating Skinning window, independent of the module host layout."""
     global _BOARD
-    # Never create a bare Artisan context: Maya labels it Paint Attributes.
-    # Initialize Paint Skin Weights first, then apply the legacy Load UI options.
-    skin_tools = tools["NLTA_Skinning"]
-    if skin_tools.EnsureSkinSession(warn=False):
-        if skin_tools.EnsurePaintContext():
-            tools["NLTA_Brush"].loadUi()
+    # Opening the board is UI-only. Never change Maya's current tool or
+    # Paint Skin selection/painting submode here.
 
     if _BOARD is not None:
         try:
