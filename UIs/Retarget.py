@@ -19,6 +19,14 @@ import maya.mel as mel
 import maya.OpenMayaUI as omui
 import NLTA_RetargetV2 as rt
 
+# Maya keeps libraries in sys.modules even after the Shelf downloads new files.
+# Reload the shared engine with the UI so both use the same revision.
+rt = importlib.reload(rt)
+if not callable(getattr(rt, "filename_namespace", None)):
+    raise ImportError("Retarget engine is outdated: {}. Synchronize Libs/NLTA_RetargetV2.py and reopen Retarget.".format(
+        getattr(rt, "__file__", "<unknown>")))
+print("[NLTA Retarget] Engine reloaded: " + str(rt.__file__))
+
 try:
     from PySide6 import QtWidgets, QtCore, QtGui
     from shiboken6 import getCppPointer
