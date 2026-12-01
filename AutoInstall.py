@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 import maya.cmds as cmds
 
 
-TOOLS = ("Skinning", "Setup", "Scene", "Research", "Retarget")
+TOOLS = ("Skinning", "Setup", "Scene", "Research", "Retarget", "ASSupport")
 DEFAULT_INSTALL_FOLDER = r"D:\NLTA"
 REPOSITORY_URL = "https://github.com/nguyenletrian/ModuleGithubPublic.git"
 LOADER_URL = (
@@ -326,7 +326,7 @@ GH.CreateTool({{
 }})
 """.format(
         folder=folder, tool=tool,
-        standalone=(tool == "Skinning"),
+        standalone=(tool in ("Skinning", "ASSupport")),
         columns=(1 if tool == "Retarget" else 4))
 
 
@@ -336,7 +336,7 @@ def _installed_shelf_buttons(shelf, tool):
     for button in cmds.shelfLayout(shelf, query=True, childArray=True) or []:
         if cmds.objectTypeUI(button) != "shelfButton":
             continue
-        if cmds.shelfButton(button, query=True, label=True) != tool:
+        if cmds.shelfButton(button, query=True, label=True) != ("AS Support" if tool == "ASSupport" else tool):
             continue
         command = cmds.shelfButton(button, query=True, command=True) or ""
         annotation = cmds.shelfButton(button, query=True, annotation=True) or ""
@@ -352,7 +352,8 @@ def _create_shelf(folder):
         raise RuntimeError("Select an active Maya shelf before installing NLTA")
     for tool in TOOLS:
         options = dict(
-            label=tool, imageOverlayLabel=tool,
+            label=("AS Support" if tool == "ASSupport" else tool),
+            imageOverlayLabel=("AS Support" if tool == "ASSupport" else tool),
             image1="commandButton.png", image="commandButton.png",
             style="iconAndTextHorizontal", sourceType="python",
             annotation="NLTA / {} - updates from GitHub on open".format(tool),

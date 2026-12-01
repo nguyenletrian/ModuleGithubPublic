@@ -62,7 +62,7 @@ def load_installer(fake):
     assert len(group) == len(NAMES)
     scope = {
         "cmds": fake,
-        "TOOLS": ("Skinning", "Setup", "Scene", "Research", "Retarget"),
+        "TOOLS": ("Skinning", "Setup", "Scene", "Research", "Retarget", "ASSupport"),
         "LOADER_URL": (
             "https://api.github.com/repos/nguyenletrian/"
             "ModuleGithubPublic/contents/Github.py?ref=main"),
@@ -92,15 +92,18 @@ class PublicInstallerTests(unittest.TestCase):
 
     def test_shelf_commands_compile_and_reinstall_is_idempotent(self):
         self.assertEqual(self.scope["_create_shelf"](str(self.root)), "Shelf1")
-        self.assertEqual(len(self.cmds.buttons), 5)
+        self.assertEqual(len(self.cmds.buttons), 6)
         self.scope["_create_shelf"](str(self.root))
-        self.assertEqual(len(self.cmds.buttons), 5)
+        self.assertEqual(len(self.cmds.buttons), 6)
         for button in self.cmds.buttons:
             script = button["command"]
             compile(script, "shelf_" + button["label"], "exec")
             self.assertIn("GH.CreateTool(", script)
             self.assertIn('"updateFromGitHub": True', script)
-            self.assertIn('"module": {!r}'.format(button["label"]), script)
+            module = "ASSupport" if button["label"] == "AS Support" else button["label"]
+            self.assertIn('"module": {!r}'.format(module), script)
+            if module == "ASSupport":
+                self.assertIn('"standalone": True', script)
             self.assertIn("toolFolder = " + repr(str(self.root)), script)
 
     def test_public_download_verifies_blob_sha(self):

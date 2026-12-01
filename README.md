@@ -1,6 +1,6 @@
 # NLTA Tools — Maya Public Test Distribution
 
-**Public test build** of Skinning, Setup, Scene, Research and Retarget
+**Public test build** of Skinning, Setup, Scene, Research, Retarget and AS Support
 modules. The source of truth for development remains the **private**
 \`MayaScriptBefore/ModuleGithub\` workspace; this repository is used to test
 portable Maya installations before licensing is enabled.
@@ -23,7 +23,7 @@ with open(path, "r", encoding="utf-8") as file:
 
 3. AutoInstall creates \`<maya user scripts>/NLTA/\`, downloads **Github.py**
    and the required tool source files from this public repository, then adds
-   five Shelf buttons: **Skinning, Setup, Scene, Research, Retarget**.
+   six Shelf buttons: **Skinning, Setup, Scene, Research, Retarget, AS Support**.
 4. Click a Shelf button. Its loader checks GitHub blob SHAs and refreshes
    changed modules before launching the UI. Reinstalling updates matching NLTA
    Shelf buttons instead of duplicating them.
@@ -58,7 +58,7 @@ AutoInstall.py       single-file Maya installer
 Github.py            Maya Shelf loader + public SHA updater
 RetargetTool.py      compatibility launcher
 Libs/                common Maya modules
-UIs/                 Skinning, Setup, Scene, Research, Retarget and submodules
+UIs/                 Skinning, Setup, Scene, Research, Retarget, AS Support and submodules
 tests/               offline tests + a Maya smoke-check helper
 \`\`\`
 
@@ -88,3 +88,11 @@ actions in a disposable Maya scene. Report the Script Editor traceback
 and module path for failures.
 
 **Status:** this is a testing release, not a verified Maya production build.
+
+## AS Support
+
+Open the AS Support Shelf button. Facial Guide provides Export and Import of
+`FaceFitSkeleton` as a Maya ASCII (.ma) file. Load AdvancedSkeleton before use
+for UI settings synchronization. Import refuses to replace an existing guide;
+use a compatible model name and topology. External connections are not exported.
+Re-run the latest AutoInstall once to add the new Shelf button to an existing installation.

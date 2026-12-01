@@ -179,7 +179,7 @@ def _RequestedGithubFiles(tree, requested):
     """Select window source code/dependencies; never fetch scene/user JSON."""
     modules = set(requested or ())
     if not modules:
-        modules = {"Skinning", "Setup", "Scene", "Research", "Retarget"}
+        modules = {"Skinning", "Setup", "Scene", "Research", "Retarget", "ASSupport"}
     root = (setting["source_root"].strip("/") + "/") if setting["source_root"].strip("/") else ""
     prefixes = [root + 'Libs/']
     names = {root + 'Github.py'}
@@ -294,7 +294,7 @@ def _DropForeignNLTAModules(toolFolder):
     affected = []
     for name, module in list(sys.modules.items()):
         if not (name.startswith("NLTA_") or
-                name in ("Skinning", "Setup", "Scene", "Research", "Retarget")):
+                name in ("Skinning", "Setup", "Scene", "Research", "Retarget", "ASSupport")):
             continue
         if name not in available:
             continue
