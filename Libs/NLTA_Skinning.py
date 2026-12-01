@@ -1143,7 +1143,8 @@ def ExportAllSkinUrl(folder, *arr):
             continue
         transformName = transform.replace("|", "&").replace(":", "%")
         jsonData[transformName] = {"skinName": skin}
-        options = dict(export=True, deformer=skin, path=folder)
+        options = dict(export=True, deformer=skin, path=folder,
+                       weightPrecision=12, weightTolerance=0.0)
         if version != "2018":
             options["format"] = "XML"
         cmds.deformerWeights(transformName + ".xml", **options)
@@ -1288,6 +1289,45 @@ def _SkinComponentCount(shape):
     return len(cmds.ls(shape + ".cv[*][*]", flatten=True) or [])
 
 
+def _ImportSkinWeights(folder, transformName, transform, skinName, influences, extraInfluences):
+    # Prevent intermediate normalization and influence limits from changing XML weights.
+    saved = {}
+    changes = [(skinName + ".obeyMaxInfluences", 0),
+               (skinName + ".normalizeWeights", 0)]
+    for joint in influences:
+        plug = joint + ".liw"
+        if cmds.objExists(plug):
+            changes.append((plug, 0))
+    # Validate all required setting changes before touching the weight data.
+    for plug, value in changes:
+        old = cmds.getAttr(plug)
+        if old != value:
+            if not cmds.getAttr(plug, settable=True):
+                raise RuntimeError("Cannot temporarily change " + plug)
+            saved[plug] = old
+    modified = []
+    try:
+        for plug, value in changes:
+            if plug in saved:
+                cmds.setAttr(plug, value)
+                modified.append(plug)
+        result = cmds.deformerWeights(transformName + ".xml", im=True, method="index",
+                                      deformer=skinName, path=folder)
+        if not result:
+            raise RuntimeError("Skin weight import failed: " + transformName)
+        if extraInfluences:
+            shape = _SkinGeometryShape(transform)
+            components = shape + (".vtx[*]" if cmds.nodeType(shape) == "mesh" else ".cv[*][*]")
+            cmds.skinPercent(skinName, components,
+                             transformValue=[(joint, 0.0) for joint in extraInfluences],
+                             normalize=False)
+        # Match the legacy and native Maya default final normalization pass.
+        cmds.skinCluster(skinName, edit=True, forceNormalizeWeights=True)
+    finally:
+        for plug in reversed(modified):
+            cmds.setAttr(plug, saved[plug])
+
+
 def ImportAllSkinUrl(folder, keepHistory, *arr, geometry=None):
     if not os.path.isdir(folder):
         cmds.warning("Skin data folder not found: " + folder)
@@ -1332,6 +1372,7 @@ def ImportAllSkinUrl(folder, keepHistory, *arr, geometry=None):
         if len(validJoints) != len(joints) or len(set(validJoints)) != len(joints):
             skipped += 1
             continue
+        extraInfluences = []
         if keepHistory or (isSurface and existing):
             if not existing:
                 cmds.warning("No existing skinCluster on " + transform)
@@ -1339,18 +1380,19 @@ def ImportAllSkinUrl(folder, keepHistory, *arr, geometry=None):
                 continue
             bound = cmds.skinCluster(existing, query=True, influence=True) or []
             bound = set(cmds.ls(bound, long=True) or [])
-            if bound != set(validJoints):
-                cmds.warning("Existing skin influences differ from XML: " + transform)
+            if not set(validJoints).issubset(bound):
+                cmds.warning("Existing skin is missing XML influences: " + transform)
                 skipped += 1
                 continue
-        planned.append((transform, transformName, validJoints, existing, isSurface))
+            extraInfluences = sorted(bound - set(validJoints))
+        planned.append((transform, transformName, validJoints, existing, isSurface, extraInfluences))
 
     if not planned:
         cmds.warning("No skin weights imported.")
         return False
     cmds.currentTime(0)
     imported = 0
-    for transform, transformName, validJoints, existing, isSurface in planned:
+    for transform, transformName, validJoints, existing, isSurface, extraInfluences in planned:
         # Keep Surface construction history and existing skin connections intact.
         if not keepHistory and not isSurface:
             cmds.delete(transform, constructionHistory=True)
@@ -1380,10 +1422,9 @@ def ImportAllSkinUrl(folder, keepHistory, *arr, geometry=None):
             else:
                 skinName = cmds.skinCluster(validJoints + [transform], toSelectedBones=True,
                                             bindMethod=0, skinMethod=0, normalizeWeights=1,
-                                            maximumInfluences=1)[0]
-            cmds.deformerWeights(transformName + ".xml", im=True, method="index",
-                                 deformer=skinName, path=folder)
-            cmds.skinCluster(skinName, edit=True, forceNormalizeWeights=True)
+                                            maximumInfluences=1, obeyMaxInfluences=False)[0]
+            _ImportSkinWeights(folder, transformName, transform, skinName,
+                               validJoints + extraInfluences, extraInfluences)
             if transformName in jsonData:
                 desired = jsonData[transformName]["skinName"]
                 if desired != skinName and not cmds.objExists(desired):
