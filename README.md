@@ -92,7 +92,7 @@ and module path for failures.
 ## AS Support
 
 Open the AS Support Shelf button. Facial Guide provides Export and Import of
-`FaceFitSkeleton` as a Maya ASCII (.ma) file. Load AdvancedSkeleton before use
+`FaceFitSkeleton` as `ASData/FacialGuide.ma`, next to the saved Maya scene. Export creates ASData if missing and overwrites FacialGuide.ma; Import reads the same path without a file dialog. Load AdvancedSkeleton before use
 for UI settings synchronization. Import refuses to replace an existing guide;
 use a compatible model name and topology. External connections are not exported.
 Re-run the latest AutoInstall once to add the new Shelf button to an existing installation.

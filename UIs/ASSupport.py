@@ -23,13 +23,18 @@ def _guide():
 
 
 def _path(filePath):
+    if filePath is None:
+        scene = cmds.file(query=True, sceneName=True)
+        if not scene:
+            raise RuntimeError("Save the Maya scene before using AS Support.")
+        filePath = os.path.join(os.path.dirname(scene), "ASData", "FacialGuide.ma")
     path = os.path.abspath(os.fspath(filePath))
     if not path.lower().endswith(".ma"):
         raise ValueError("Facial Guide requires a Maya ASCII (.ma) file.")
     return path
 
 
-def exportFacialGuide(filePath):
+def exportFacialGuide(filePath=None):
     path = _path(filePath)
     guide = _guide()
     if not guide:
@@ -39,15 +44,18 @@ def exportFacialGuide(filePath):
         if cmds.columnLayout("asColumnLayout", exists=True):
             _asCall("asFaceUpdateInfo 0")
         cmds.select(guide, replace=True)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         cmds.file(path, force=True, type="mayaAscii", options="v=0;",
-                  exportSelected=True, inputConnections=False)
+                  exportSelected=True, constructionHistory=False,
+                  constraints=False, expressions=False, channels=False,
+                  shader=True)
     finally:
         cmds.select(selection, replace=True) if selection else cmds.select(clear=True)
     print("[AS Support] Facial Guide exported: " + path)
     return path
 
 
-def importFacialGuide(filePath):
+def importFacialGuide(filePath=None):
     path = _path(filePath)
     if _guide():
         raise RuntimeError("FaceFitSkeleton already exists. Existing guide was not changed.")
@@ -93,30 +101,15 @@ def importFacialGuide(filePath):
     return nodes
 
 
-def _browse(export):
-    paths = cmds.fileDialog2(fileMode=0 if export else 1, dialogStyle=2,
-                            caption="Export Facial Guide" if export else "Import Facial Guide",
-                            fileFilter="Maya ASCII (*.ma)") or []
-    if not paths:
-        return
-    path = paths[0]
-    if export and not path.lower().endswith(".ma"):
-        path += ".ma"
-    if export:
-        exportFacialGuide(path)
-    else:
-        importFacialGuide(path)
-
-
 def _layout(parent):
     root = cmds.columnLayout(adjustableColumn=True, parent=parent, rowSpacing=4)
     frame = cmds.frameLayout(label="Facial Guide", parent=root, collapsable=False,
                              marginWidth=5, marginHeight=5)
     row = cmds.rowLayout(numberOfColumns=2, adjustableColumn=2, parent=frame)
     cmds.button(label="Export Facial Guide", width=155, height=33, parent=row,
-                command=lambda *_: _browse(True))
+                command=lambda *_: exportFacialGuide())
     cmds.button(label="Import Facial Guide", width=155, height=33, parent=row,
-                command=lambda *_: _browse(False))
+                command=lambda *_: importFacialGuide())
     return root
 
 
