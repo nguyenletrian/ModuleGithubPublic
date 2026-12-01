@@ -80,9 +80,28 @@ class CopyWeightTests(unittest.TestCase):
             "cmds": self.cmds, "NLTA_Skinning": types.SimpleNamespace(CopyVertexWeights=self.copy)})
         self.assertEqual(callback(), 1)
         self.cmds.ls.assert_called_once_with(orderedSelection=True, flatten=True, long=True)
+        self.cmds.repeatLast.assert_called_once_with(
+            addCommand='python("import NLTA_Brush; NLTA_Brush.CopyWeight(registerRepeat=False)")',
+            addCommandLabel="Copy Vertex Weight")
+        self.cmds.repeatLast.side_effect = RuntimeError("Cannot register during Repeat Last")
+        # Simulate G repeatedly on the current selection. No registration
+        # must occur from the repeated command itself.
+        self.assertEqual(callback(registerRepeat=False), 1)
+        self.assertEqual(callback(registerRepeat=False), 1)
         self.cmds.repeatLast.assert_called_once()
+        self.assertEqual(len(self.writes), 3)
         self.cmds.select.assert_not_called()
         self.cmds.artAttrSkinPaintCtx.assert_not_called()
+
+    def test_registration_failure_does_not_fail_successful_copy(self):
+        self.cmds.ls.return_value = [A+".vtx[0]", B+".vtx[1]"]
+        self.cmds.repeatLast.side_effect = RuntimeError("Maya command error")
+        callback = load_function("Libs/NLTA_Brush.py", "CopyWeight", {
+            "cmds": self.cmds, "NLTA_Skinning": types.SimpleNamespace(CopyVertexWeights=self.copy)})
+        self.assertEqual(callback(), 1)
+        self.assertEqual(len(self.writes), 1)
+        self.cmds.warning.assert_called_once_with(
+            "Copy Weight succeeded; Repeat Last registration failed: Maya command error")
 
 
 if __name__ == "__main__":

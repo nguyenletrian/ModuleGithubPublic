@@ -77,14 +77,19 @@ def flood(*arr):
                                  clear=True)
 
 
-def CopyWeight(*arr):
+def CopyWeight(*arr, registerRepeat=True):
     """Copy the first selected vertex to the remaining vertices."""
     vertices = cmds.ls(orderedSelection=True, flatten=True, long=True) or []
     count = NLTA_Skinning.CopyVertexWeights(vertices)
-    if count:
-        cmds.repeatLast(
-            addCommand='python("import NLTA_Brush; NLTA_Brush.CopyWeight()")',
-            addCommandLabel="Copy Vertex Weight")
+    if count and registerRepeat:
+        # Maya cannot add a repeatLast command while executing Repeat Last.
+        # The G callback must copy weights only, not register itself again.
+        try:
+            cmds.repeatLast(
+                addCommand='python("import NLTA_Brush; NLTA_Brush.CopyWeight(registerRepeat=False)")',
+                addCommandLabel="Copy Vertex Weight")
+        except RuntimeError as exc:
+            cmds.warning("Copy Weight succeeded; Repeat Last registration failed: " + str(exc))
     return count
 
 
