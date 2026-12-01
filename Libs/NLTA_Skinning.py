@@ -606,6 +606,16 @@ def addUnlockUp(*arr):
     singleUnlock([jointActive, parentJoint])
     SelectPaintInfluence(session["mesh"], parentJoint)
 
+def _PaintAfterVertexUnlock(mesh, joint):
+    """Only Unlock 2 / Unlock Affect explicitly enter Paint Skin mode."""
+    cmds.select(mesh, replace=True)
+    if not EnsurePaintContext(mesh):
+        mel.eval("ArtPaintSkinWeightsTool;")
+    if EnsurePaintContext(mesh):
+        cmds.artAttrSkinPaintCtx("artAttrSkinContext", edit=True, skinPaintMode=1)
+    return SelectPaintInfluence(mesh, joint)
+
+
 def UnlockTwoJoints(*arr):
     selection = cmds.ls(sl=True, fl=True) or []
     if not selection or ".vtx[" not in selection[0]:
@@ -638,7 +648,7 @@ def UnlockTwoJoints(*arr):
         return
     jointA = _BoundJoint(skin, jointA, joints)
     jointB = _BoundJoint(skin, jointB, joints)
-    SelectPaintInfluence(mesh, jointB)
+    _PaintAfterVertexUnlock(mesh, jointB)
     return jointA, jointB
 
 def UnlockInfluenceJoints(*arr):
@@ -679,7 +689,7 @@ def UnlockInfluenceJoints(*arr):
     if not active:
         return
 
-    SelectPaintInfluence(mesh, active)
+    _PaintAfterVertexUnlock(mesh, active)
     return unlocked
 
 def addUnlockDown(*arr):
