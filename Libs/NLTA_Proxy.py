@@ -15,89 +15,79 @@ for module in [NLTA_General,NLTA_Mesh,NLTA_Axis]:
         
 
 session = {}
+def _createProxyMesh(axis=None):
+    """Build a proxy from explicit components without switching Maya tools."""
+    selection = cmds.ls(selection=True, long=True, flatten=True) or []
+    if not selection:
+        cmds.warning("Select the source mesh components.")
+        return
+    faces = cmds.ls(cmds.polyListComponentConversion(selection, toFace=True) or [],
+                    flatten=True, long=True) or []
+    if not faces:
+        cmds.warning("No source faces found.")
+        return
+
+    def transform(node):
+        if cmds.nodeType(node) == "mesh":
+            return cmds.listRelatives(node, parent=True, fullPath=True)[0]
+        return node
+
+    source = transform(faces[0].split(".f[", 1)[0])
+    if any(transform(face.split(".f[", 1)[0]) != source for face in faces):
+        cmds.warning("Create Proxy requires components from one mesh.")
+        return
+    history = cmds.listHistory(source, pruneDagObjects=True) or []
+    skins = cmds.ls(history, type="skinCluster") if history else []
+    sourceSkin = skins[0] if skins else None
+    influences = _proxyInfluencePaths(sourceSkin) if sourceSkin else []
+    faceIds = {int(face.rsplit(".f[", 1)[1].rstrip("]")) for face in faces}
+
+    try:
+        proxy = cmds.ls(cmds.duplicate(source, returnRootsOnly=True)[0], long=True)[0]
+        keep = [proxy + ".f[{}]".format(i) for i in sorted(faceIds)]
+        if axis is not None:
+            # Use the cluster center, without creating/selecting temporary joints.
+            cluster, handle = cmds.cluster(keep)
+            try:
+                center = cmds.xform(handle, query=True, worldSpace=True, rotatePivot=True)
+                direction = 1 if center["xyz".index(axis)] > 0 else 0
+            finally:
+                cmds.delete(cluster, handle)
+        remove = [proxy + ".f[{}]".format(i)
+                  for i in range(cmds.polyEvaluate(proxy, face=True))
+                  if i not in faceIds]
+        if remove:
+            cmds.delete(remove)
+        if axis is not None:
+            cmds.polyMirrorFace(proxy, cutMesh=True, axis="xyz".index(axis),
+                                axisDirection=direction, mergeMode=0)
+        cmds.delete(proxy, constructionHistory=True)
+        if sourceSkin:
+            targetSkin = cmds.skinCluster(
+                influences, proxy, toSelectedBones=True, bindMethod=3,
+                normalizeWeights=1, weightDistribution=0,
+                maximumInfluences=4, dropoffRate=4, removeUnusedInfluence=False)[0]
+            cmds.copySkinWeights(
+                sourceSkin=sourceSkin, destinationSkin=targetSkin, noMirror=True,
+                surfaceAssociation="closestComponent" if axis else "closestPoint",
+                influenceAssociation=["name", "closestJoint"])
+        # Store the new proxy directly; Copy Proxy would change selection.
+        session["mesh"] = proxy
+        session["vertex"] = cmds.ls(proxy + ".vtx[*]", flatten=True, long=True) or []
+        print("[NLTA] Created Proxy: " + proxy)
+        return proxy
+    finally:
+        # Some Maya creation commands change selection implicitly.
+        cmds.select(selection, replace=True)
+
+
 def singleProxy(*arr):
-    selection = cmds.ls(selection=True)
-    if cmds.objectType(selection[0]) == "mesh":
-        mel.eval('ConvertSelectionToFaces;')
-        face = cmds.ls(selection=True)
-        meshTransform = selection[0].split(".")[0]
-        skinCluster = mel.eval('findRelatedSkinCluster '+meshTransform)
-        if skinCluster:
-            joint = cmds.skinCluster(skinCluster,query=True,inf=True)
+    return _createProxyMesh()
 
-        meshNew =  cmds.ls(cmds.duplicate(meshTransform)[0],uuid=True)[0]
-        meshNew =  cmds.ls(meshNew,ap=True)[0]
-        faceNew = cmds.ls(meshNew+".f[*]")
-        arrayTemp = []
-        for a in face:
-            faceName = a.replace(meshTransform,meshNew)
-            arrayTemp.append(faceName)
-        cmds.select(faceNew)
-        cmds.select(arrayTemp,deselect=True)
-        cmds.delete()
-        cmds.delete(meshNew,constructionHistory=True)
-        if skinCluster:
-            cmds.select(joint)
-            cmds.select(meshNew,add=True)
-            NLTA_General.bindSkin()
-            cmds.select(meshTransform)
-            cmds.select(meshNew,add=True)
-            newSkinCluster = mel.eval('findRelatedSkinCluster '+meshNew)
-            mel.eval('copySkinWeights -ss '+skinCluster+' -ds '+newSkinCluster+' -noMirror -surfaceAssociation closestPoint -influenceAssociation closestJoint;')
-            cmds.select(meshNew)            
-        else:
-            cmds.select(meshNew)
-        copyProxy()
-        cmds.warning("Done!!!")
 
-def createProxy(axis,*arr):
-    selection = cmds.ls(selection=True)
-    if cmds.objectType(selection[0]) == "mesh":
-        mel.eval('ConvertSelectionToFaces;')
-        face = cmds.ls(selection=True)
-        meshTransform = selection[0].split(".")[0]
-        skinCluster = mel.eval('findRelatedSkinCluster '+meshTransform)
-        if skinCluster:
-            joint = cmds.skinCluster(skinCluster,query=True,inf=True)
+def createProxy(axis, *arr):
+    return _createProxyMesh(axis)
 
-        meshNew =  cmds.ls(cmds.duplicate(meshTransform)[0],uuid=True)[0]
-        meshNew =  cmds.ls(meshNew,ap=True)[0]
-        faceNew = cmds.ls(meshNew+".f[*]")
-        arrayTemp = []
-        for a in face:
-            faceName = a.replace(meshTransform,meshNew)
-            arrayTemp.append(faceName)
-
-        cluster = cmds.cluster(arrayTemp)
-        axisNegPos = NLTA_General.checkNegPosAxis(cluster,axis)
-        if axisNegPos == "-":
-            direction = str(0)
-        else:
-            direction = str(1)
-        cmds.delete(cluster)
-
-        axisArray = ["x","y","z"]
-        axisIndex = str(axisArray.index(axis))
-
-        cmds.select(faceNew)
-        cmds.select(arrayTemp,deselect=True)
-        cmds.delete()
-
-        mel.eval('polyMirrorFace  -cutMesh 1 -axis '+axisIndex+' -axisDirection '+direction+' -mergeMode 0 -mergeThresholdType 0.001 '+meshNew+';')#-mergeThreshold 0.001 
-        cmds.delete(meshNew,constructionHistory=True)
-        cmds.select(joint)
-        cmds.select(meshNew,add=True)
-        NLTA_General.bindSkin()
-        cmds.select(meshTransform)
-        cmds.select(meshNew,add=True)
-        
-        #mel.eval('copySkinWeights  -noMirror -surfaceAssociation closestPoint -influenceAssociation oneToOne -influenceAssociation closestJoint -normalize;')
-        #copySkinWeights -ss skinCluster1 -ds skinCluster16 -noMirror -surfaceAssociation closestComponent -influenceAssociation closestJoint;
-        newSkinCluster = mel.eval('findRelatedSkinCluster '+meshNew)
-        mel.eval('copySkinWeights -ss '+skinCluster+' -ds '+newSkinCluster+' -noMirror -surfaceAssociation closestComponent -influenceAssociation closestJoint;')
-        cmds.select(meshNew)
-        copyProxy()
-        cmds.warning("Done!!!")
 
 def copyProxy(*arr):
     global session
