@@ -45,6 +45,7 @@ STEP_FILES = (
     ("PoleVector", "Retarget_PoleVector.py"),
     ("Connect", "Retarget_Connect.py"),
     ("Animation", "Retarget_Animation.py"),
+    ("AddKey", "Retarget_AddKey.py"),
     ("Constraint", "Retarget_Constraint.py"),
     ("Bake", "Retarget_Bake.py"),
     ("CleanAnimation", "Retarget_CleanAnimation.py"),
@@ -105,7 +106,7 @@ def _default_steps():
              for index, (kind, _) in enumerate(STEP_FILES) if kind not in ("Note", "Group")]
     # Optional modules require an object/file or a later Bake stage.
     for step in steps:
-        if step["kind"] in ("ScaleFromObjectDistance", "Bake", "CleanAnimation", "Clean", "PythonFile", "Transform",
+        if step["kind"] in ("ScaleFromObjectDistance", "Bake", "AddKey", "CleanAnimation", "Clean", "PythonFile", "Transform",
                             "OffsetPosition", "SetValue", "CopyAttribute", "MatchTransform", "MatchRotatePair", "MatchRotate", "CreateJoint", "PoleVector", "Connect", "Constraint"):
             step["enabled"] = False
     return steps
