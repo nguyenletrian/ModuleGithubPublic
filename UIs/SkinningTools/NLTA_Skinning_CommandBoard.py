@@ -1549,7 +1549,7 @@ class SkinningBoard(QtWidgets.QWidget):
     def dispatch(self, action_id, callback):
         # Selection and file operations must not activate Paint Skin.
         if action_id in ("proxy/proxy/Copy Proxy", "proxy/proxy/Paste Proxy",
-                         "weight/switch/Copy Weight",
+                         "weight/switch/Copy Weight", "skin/bind/Copy Skin",
                          "files/io/Import Skin", "files/io/Import Existing",
                          "files/io/Import Folder", "files/io/Quick Import"):
             return callback()
