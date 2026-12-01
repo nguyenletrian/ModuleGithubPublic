@@ -18,6 +18,20 @@ OLD_NS = "RT_OLD"
 CLIP_NS = "RT_CLIP"
 
 
+def filename_namespace(path, fallback="Asset"):
+    """Maya-safe namespace from the filename without extension."""
+    name = str(path or "").strip().replace(chr(92), "/").rstrip("/")
+    if not name:
+        return fallback
+    stem = os.path.splitext(name.rsplit("/", 1)[-1])[0]
+    result = re.sub(r"[^A-Za-z_0-9]", "_", stem)
+    if not result:
+        return fallback
+    if result[0].isdigit():
+        result = "_" + result
+    return result
+
+
 def animation_files(path):
     path = os.path.abspath(os.path.expanduser(str(path).strip()))
     if os.path.isdir(path):
@@ -135,9 +149,10 @@ def load_asset(path, namespace, prefer_reference=True):
         previous_mode = str(mel.eval("FBXImportMode -q;")).strip().lower()
         mel.eval('FBXImportMode -v "add";')
         try:
+            options = {"reference": True} if prefer_reference else {"i": True}
             new_nodes = _load_file(
-                path, namespace, i=True, type="FBX",
-                mergeNamespacesOnClash=False, returnNewNodes=True)
+                path, namespace, type="FBX",
+                mergeNamespacesOnClash=False, returnNewNodes=True, **options)
         finally:
             if previous_mode in ("add", "merge", "exmerge"):
                 mel.eval('FBXImportMode -v "{}";'.format(previous_mode))
@@ -168,21 +183,19 @@ def load_asset(path, namespace, prefer_reference=True):
 
 
 def load_retarget_assets(general, clip, context):
-    """Import one clean scene's rig, optional rest pose and selected clip.
-
-    All three assets are imported, not Maya-referenced. The reference pose
-    supplies source bind transforms when available; the clip always supplies
-    animated transforms for baking. The caller creates the empty scene first.
-    """
+    """Load rig, rest pose and clip using their independent load modes."""
     target_ns = str(general["new_namespace"]).strip(":")
     clip_ns = str(general["old_animations_namespace"]).strip(":")
     pose_ns = str(general["reference_pose_namespace"]).strip(":")
     pose_path = str(general.get("reference_pose_path") or "").strip()
 
-    load_asset(general["new_path"], target_ns, prefer_reference=False)
+    load_asset(general["new_path"], target_ns,
+               prefer_reference=general.get("new_load_mode") == "Reference")
     if pose_path:
-        load_asset(pose_path, pose_ns, prefer_reference=False)
-    load_asset(clip, clip_ns, prefer_reference=False)
+        load_asset(pose_path, pose_ns,
+                   prefer_reference=general.get("reference_pose_load_mode") == "Reference")
+    load_asset(clip, clip_ns,
+               prefer_reference=general.get("old_animations_load_mode") == "Reference")
 
     context.update({
         "source_namespace": pose_ns if pose_path else clip_ns,

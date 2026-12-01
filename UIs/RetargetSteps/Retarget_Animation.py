@@ -27,7 +27,8 @@ def Run(settings, context):
     clip = context.get("animation_path_override") or files[0]
     namespace = (context.get("reference_namespaces") or {}).get(
         "old_animations") or rt.CLIP_NS
-    rt.load_asset(clip, namespace, prefer_reference=False)
+    rt.load_asset(clip, namespace,
+                  prefer_reference=context.get("old_animations_load_mode") == "Reference")
     context["animation_path"] = clip
     context["source_namespace_animation"] = namespace
     context["animation_loaded"] = True

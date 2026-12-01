@@ -184,10 +184,11 @@ def _execution_records(records):
 def _general_defaults():
     """Fields owned by the main Retarget form, not an execution module."""
     return {
-        "new_path": "", "new_namespace": rt.NEW_NS,
+        "new_path": "", "new_namespace": rt.NEW_NS, "new_load_mode": "Import",
         "old_animations_path": "", "old_animations_mode": "File",
-        "old_animations_namespace": rt.OLD_NS,
+        "old_animations_namespace": rt.OLD_NS, "old_animations_load_mode": "Import",
         "reference_pose_path": "", "reference_pose_namespace": "RT_REF_POSE",
+        "reference_pose_load_mode": "Import",
         "output_folder": "",
     }
 
@@ -198,26 +199,51 @@ def _normalize_general(data):
         normalized = dict(data)
         if "old_animations_path" not in normalized:
             normalized["old_animations_path"] = normalized.get("old_path", "")
-        if "old_animations_namespace" not in normalized:
-            normalized["old_animations_namespace"] = normalized.get(
-                "old_namespace", rt.OLD_NS)
+        if "old_animations_namespace" not in normalized and "old_namespace" in normalized:
+            normalized["old_animations_namespace"] = normalized["old_namespace"]
         defaults.update({key: value for key, value in normalized.items()
                          if key in defaults})
+        for path_key, ns_key, fallback in (
+            ("new_path", "new_namespace", rt.NEW_NS),
+            ("old_animations_path", "old_animations_namespace", rt.OLD_NS),
+            ("reference_pose_path", "reference_pose_namespace", "RT_REF_POSE"),
+        ):
+            path = str(defaults.get(path_key) or "").strip()
+            if path and not str(normalized.get(ns_key) or "").strip():
+                folder = (path_key == "old_animations_path" and
+                          str(defaults["old_animations_mode"]).title() == "Folder")
+                defaults[ns_key] = "" if folder else rt.filename_namespace(path, fallback)
+        for key in ("new_load_mode", "old_animations_load_mode", "reference_pose_load_mode"):
+            defaults[key] = str(defaults.get(key) or "Import").strip().title()
     return defaults
+
+
+def _effective_general(settings, clip=None):
+    """Resolve automatic folder namespaces for the current clip or first preview."""
+    data = _normalize_general(settings)
+    if not data["old_animations_namespace"]:
+        source = data["old_animations_path"]
+        if not clip and os.path.isdir(source):
+            try:
+                clip = rt.animation_files(source)[0]
+            except ValueError:
+                pass
+        data["old_animations_namespace"] = rt.filename_namespace(clip or source, rt.OLD_NS)
+    return data
 
 
 def _general_context(settings, context):
     """Validate general metadata and initialize step context without imports."""
-    data = _normalize_general(settings)
+    data = _effective_general(settings, context.get("animation_path_override") or context.get("animation_path"))
     mode = str(data["old_animations_mode"] or "File").strip().title()
     if mode not in ("File", "Folder"):
         raise ValueError("Old Animations mode must be File or Folder.")
     namespaces = {}
     files = {}
-    for role, path_key, namespace_key in (
-        ("new_rig", "new_path", "new_namespace"),
-        ("old_animations", "old_animations_path", "old_animations_namespace"),
-        ("reference_pose", "reference_pose_path", "reference_pose_namespace"),
+    for role, path_key, namespace_key, load_key in (
+        ("new_rig", "new_path", "new_namespace", "new_load_mode"),
+        ("old_animations", "old_animations_path", "old_animations_namespace", "old_animations_load_mode"),
+        ("reference_pose", "reference_pose_path", "reference_pose_namespace", "reference_pose_load_mode"),
     ):
         path = str(data.get(path_key) or "").strip()
         if (path and (role != "old_animations" or mode == "File")
@@ -230,7 +256,10 @@ def _general_context(settings, context):
         if namespace == rt.CLIP_NS:
             raise ValueError("Namespace reserved for clips: " + namespace)
         namespaces[role] = namespace
-        record = {"path": path, "namespace": namespace}
+        load_mode = data[load_key]
+        if load_mode not in ("Import", "Reference"):
+            raise ValueError("Invalid Retarget load mode: " + load_mode)
+        record = {"path": path, "namespace": namespace, "load_mode": load_mode}
         if role == "old_animations":
             record["mode"] = mode
         files[role] = record
@@ -244,6 +273,9 @@ def _general_context(settings, context):
         "new_path": files["new_rig"]["path"],
         "old_animations_path": files["old_animations"]["path"],
         "old_animations_mode": mode,
+        "old_animations_load_mode": data["old_animations_load_mode"],
+        "new_load_mode": data["new_load_mode"],
+        "reference_pose_load_mode": data["reference_pose_load_mode"],
         "reference_pose_path": files["reference_pose"]["path"],
         "output_folder": str(data.get("output_folder") or "").strip(),
         "references_loaded": False,
@@ -884,7 +916,7 @@ def _pick_pair_object(field, role):
         raise ValueError("Select exactly one Maya transform or joint.")
     node = selected[0].split("|")[-1]
     namespace = node.rsplit(":", 1)[0] if ":" in node else ""
-    general = _general_from_form()
+    general = _effective_general(_general_from_form(), _STATE.get("context", {}).get("animation_path"))
     for name, key in (("Rig", "new_namespace"),
                       ("Anim", "old_animations_namespace"),
                       ("REF", "reference_pose_namespace")):
@@ -897,6 +929,7 @@ def _pick_pair_object(field, role):
 def _constraint_role_namespace(role, general):
     key = {"Rig": "new_namespace", "Anim": "old_animations_namespace",
            "REF": "reference_pose_namespace"}[role]
+    general = _effective_general(general, _STATE.get("context", {}).get("animation_path"))
     return str(general.get(key) or "").strip(":")
 
 
@@ -1017,7 +1050,8 @@ def _pick_scale_vertex(field, role):
     namespace = mesh.split("|")[-1].rpartition(":")[0]
     key = {"Rig": "new_namespace", "Anim": "old_animations_namespace",
            "REF": "reference_pose_namespace"}[role.currentText()]
-    expected = str(_general_from_form().get(key) or "").strip(":")
+    expected = str(_effective_general(_general_from_form(),
+        _STATE.get("context", {}).get("animation_path")).get(key) or "").strip(":")
     if not expected or namespace != expected:
         raise ValueError("Pick a vertex in namespace: " + expected)
     field.setText("{}.vtx[{}]".format(rt.leaf(mesh), index))
@@ -1063,13 +1097,11 @@ def _pick_scale_destination(role_widget, object_widget):
         ("Anim", "old_animations_namespace"),
         ("REF", "reference_pose_namespace"),
     )
-    fields = UIs.get("general_fields") or {}
-    general = _STATE.get("general") or {}
+    general = _effective_general(_general_from_form(),
+        _STATE.get("context", {}).get("animation_path"))
     matches = []
     for role, key in field_keys:
-        field = fields.get(key)
-        namespace = (field.text().strip() if field is not None
-                     else str(general.get(key) or "").strip())
+        namespace = str(general.get(key) or "").strip()
         if namespace and root_ns == namespace.strip(":"):
             matches.append(role)
     if len(matches) != 1:
@@ -1103,11 +1135,8 @@ def _pick_scale_axis_attribute(axis, role_widget, object_widget, field):
     if role not in role_keys:
         raise ValueError("Select Rig, Anim or REF for the scale object.")
     key = role_keys[role]
-    general_field = UIs.get("general_fields", {}).get(key)
-    namespace = (
-        general_field.text().strip() if general_field is not None
-        else str((_STATE.get("general") or {}).get(key) or "").strip()
-    ).strip(":")
+    namespace = str(_effective_general(_general_from_form(),
+        _STATE.get("context", {}).get("animation_path")).get(key) or "").strip(":")
     selected_leaf = str(node).split("|")[-1]
     selected_namespace = (
         selected_leaf.rsplit(":", 1)[0] if ":" in selected_leaf else "")
@@ -2816,6 +2845,26 @@ def _fit_form_to_contents():
         top_level.adjustSize()
 
 
+def _update_filename_namespace(path_key, path):
+    if UIs.get("building"):
+        return
+    ns_key = {"new_path": "new_namespace",
+              "old_animations_path": "old_animations_namespace",
+              "reference_pose_path": "reference_pose_namespace"}[path_key]
+    field = UIs.get("general_fields", {}).get(ns_key)
+    if field is None:
+        return
+    selector = UIs.get("general_mode")
+    folder = (path_key == "old_animations_path" and selector is not None
+              and selector.currentText() == "Folder")
+    if folder:
+        field.clear()
+        field.setPlaceholderText("Auto: each animation filename")
+    else:
+        fallback = _general_defaults()[ns_key]
+        field.setText(rt.filename_namespace(path, fallback))
+
+
 def _build_general_form(parent):
     """Create scene-level fields above the scrollable module list."""
     section = QtWidgets.QGroupBox("General Settings")
@@ -2824,19 +2873,23 @@ def _build_general_form(parent):
     section_layout.setContentsMargins(9, 11, 9, 9)
     section_layout.setSpacing(7)
     UIs["general_fields"] = {}
+    UIs["general_load_modes"] = {}
 
     groups = (
         ("New Rig", (
             ("New Rig (.ma / .mb / .fbx)", "new_path", "file"),
-            ("New Rig Namespace", "new_namespace", "text"))),
+            ("New Rig Namespace", "new_namespace", "namespace"),
+            ("Load As", "new_load_mode", "load_mode"))),
         ("Old Animations", (
             ("Old Animations (File / Folder)", "old_animations_path",
              "animation_source"),
-            ("Old Animations Namespace", "old_animations_namespace", "text"))),
+            ("Old Animations Namespace", "old_animations_namespace", "namespace"),
+            ("Load As", "old_animations_load_mode", "load_mode"))),
         ("Reference Pose", (
             ("Reference Pose (.ma / .mb / .fbx)", "reference_pose_path",
              "file"),
-            ("Reference Pose Namespace", "reference_pose_namespace", "text"))),
+            ("Reference Pose Namespace", "reference_pose_namespace", "namespace"),
+            ("Load As", "reference_pose_load_mode", "load_mode"))),
         ("Output", (
             ("Output Folder", "output_folder", "folder"),)),
     )
@@ -2854,9 +2907,24 @@ def _build_general_form(parent):
         group.setObjectName("RetargetGeneral_" + title.replace(" ", ""))
         layout.setSpacing(5)
         for label, key, kind in descriptors:
+            if kind == "load_mode":
+                line = QtWidgets.QHBoxLayout()
+                line.addWidget(QtWidgets.QLabel(label))
+                load_mode = QtWidgets.QComboBox()
+                load_mode.addItems(["Import", "Reference"])
+                load_mode.currentIndexChanged.connect(_queue_save)
+                line.addWidget(load_mode, 1)
+                UIs["general_load_modes"][key] = load_mode
+                layout.addLayout(line)
+                continue
             layout.addWidget(QtWidgets.QLabel(label))
             line = QtWidgets.QHBoxLayout()
             field = QtWidgets.QLineEdit()
+            if kind == "namespace":
+                field.setPlaceholderText("Auto: filename")
+            if key in ("new_path", "old_animations_path", "reference_pose_path"):
+                field.textChanged.connect(
+                    lambda value, path_key=key: _update_filename_namespace(path_key, value))
             field.setMinimumWidth(0)
             field.textChanged.connect(_queue_save)
             if kind == "animation_source":
@@ -2867,6 +2935,9 @@ def _build_general_form(parent):
                 UIs["general_mode"] = mode
                 mode.currentIndexChanged.connect(
                     lambda _, editor=field: editor.clear())
+                mode.currentIndexChanged.connect(
+                    lambda _, editor=field: _update_filename_namespace(
+                        "old_animations_path", editor.text()))
                 mode.currentIndexChanged.connect(_queue_save)
             line.addWidget(field, 1)
             if kind in ("file", "folder", "animation_source"):
@@ -2897,6 +2968,8 @@ def _general_from_form():
     mode = UIs.get("general_mode")
     if mode is not None:
         values["old_animations_mode"] = mode.currentText()
+    values.update({key: widget.currentText()
+                   for key, widget in UIs.get("general_load_modes", {}).items()})
     return _normalize_general(values)
 
 
@@ -2913,6 +2986,12 @@ def _set_general_form():
             mode.blockSignals(blocked)
         for key, widget in UIs.get("general_fields", {}).items():
             widget.setText(str(general.get(key) or ""))
+        field = UIs.get("general_fields", {}).get("old_animations_namespace")
+        if field is not None:
+            field.setPlaceholderText("Auto: each animation filename" if
+                                     general["old_animations_mode"] == "Folder" else "Auto: filename")
+        for key, widget in UIs.get("general_load_modes", {}).items():
+            widget.setCurrentText(general[key])
     finally:
         UIs["building"] = prior
 
@@ -3373,10 +3452,13 @@ def _load_retarget_assets(general, clip, context):
     pose_ns = str(general["reference_pose_namespace"]).strip(":")
     pose_path = str(general.get("reference_pose_path") or "").strip()
 
-    load_asset(general["new_path"], target_ns, prefer_reference=False)
+    load_asset(general["new_path"], target_ns,
+               prefer_reference=general.get("new_load_mode") == "Reference")
     if pose_path:
-        load_asset(pose_path, pose_ns, prefer_reference=False)
-    load_asset(clip, clip_ns, prefer_reference=False)
+        load_asset(pose_path, pose_ns,
+                   prefer_reference=general.get("reference_pose_load_mode") == "Reference")
+    load_asset(clip, clip_ns,
+               prefer_reference=general.get("old_animations_load_mode") == "Reference")
 
     context.update({
         "source_namespace": pose_ns if pose_path else clip_ns,
@@ -3423,6 +3505,7 @@ def _import_assets_with_fbx_mode(general, clip, context):
 def _process_clip(general, clip, steps):
     """Process one clip inside the Maya scene that is already open."""
     steps = _validate_sequence(True, steps, clip=clip)
+    general = _effective_general(general, clip)
     context = _general_context(
         general, {"batch": True, "animation_path_override": clip,
                   "pre_bake": True})
@@ -3552,6 +3635,8 @@ def _run_retarget(*args):
         # Validate the actual pipeline of each clip before changing the scene.
         steps = [_read_instance(item) for item in manifest if any(_applies_to_clip(item, clip) for clip in clips)]
         plans = [_validate_sequence(True, steps, clip=clip) for clip in clips]
+        for clip in clips:
+            _general_context(general, {"animation_path_override": clip})
         rt.ensure_file(general["new_path"])
         pose = str(general.get("reference_pose_path") or "").strip()
         if pose:
