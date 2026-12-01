@@ -230,6 +230,75 @@ def _normalize_general(data):
     return defaults
 
 
+def _root_general(settings):
+    """Main form owns only rig, pose and output; group JSON owns animations."""
+    return {key: value for key, value in _normalize_general(settings).items()
+            if not key.startswith("old_animations_")}
+
+
+def _group_general(general, group):
+    data = _root_general(general)
+    if group is not None:
+        data.update({key: value for key, value in group.get("data", {}).items()
+                     if key.startswith("old_animations_")})
+    return _normalize_general(data)
+
+
+def _group_clips(group):
+    data = group.get("data", {})
+    path = str(data.get("old_animations_path") or "").strip()
+    if not path:
+        return None  # An ordinary, non-looping group.
+    mode = data.get("old_animations_mode", "File")
+    if mode == "File" and not os.path.isfile(path):
+        raise ValueError("Group {}: select an existing animation file.".format(group["name"]))
+    if mode == "Folder" and not os.path.isdir(path):
+        raise ValueError("Group {}: select an existing animation folder.".format(group["name"]))
+    if mode not in ("File", "Folder"):
+        raise ValueError("Group {}: invalid File / Folder mode.".format(group["name"]))
+    files = rt.selected_animation_files(path, data.get("old_animations_excluded", []))
+    return [clip for clip in files if _applies_to_clip(group, clip)]
+
+
+def _migrate_animation_source(records):
+    """Move legacy main-form source into groups without silently dropping modules."""
+    general = _normalize_general(_STATE.get("general"))
+    source = general["old_animations_path"]
+    records = _ordered_groups(records)
+    if source:
+        settings = {key: value for key, value in general.items()
+                    if key.startswith("old_animations_")}
+        groups = [item for item in records if item["kind"] == "Group"]
+        if not groups:
+            # All legacy steps used to run once per clip. Preserve that behavior.
+            identifier = uuid.uuid5(uuid.NAMESPACE_URL,
+                "NLTA Retarget legacy " + "|".join(item["id"] for item in records)).hex
+            owner = {"id": identifier, "kind": "Group", "name": "Old Animations",
+                     "order": 0, "enabled": True, "group_id": "", "apply_files": [],
+                     "data": dict(_module("Group").DefaultSetting(), **settings)}
+            records = [owner] + [dict(item, group_id=identifier) for item in records]
+        else:
+            for owner in groups:
+                if not owner.get("data", {}).get("old_animations_path"):
+                    owner["data"].update(copy.deepcopy(settings))
+                    # Convert the legacy Apply Files whitelist into checkbox exclusions.
+                    if owner.get("apply_files"):
+                        try:
+                            files = rt.animation_files(source)
+                        except (ValueError, OSError):
+                            files = []
+                        if files:
+                            excluded = owner["data"].get("old_animations_excluded", [])
+                            owner["data"]["old_animations_excluded"] = _normalize_apply_files(
+                                excluded + [_animation_filename(clip) for clip in files
+                                            if not _applies_to_clip(owner, clip)])
+                            owner["apply_files"] = []
+        for index, item in enumerate(records, 1):
+            item["order"] = index * 10
+    _STATE["general"] = _root_general(general)
+    return _ordered_groups(records)
+
+
 def _effective_general(settings, clip=None):
     """Resolve automatic folder namespaces for the current clip or first preview."""
     data = _normalize_general(settings)
@@ -277,11 +346,12 @@ def _general_context(settings, context):
         if role == "old_animations":
             record["mode"] = mode
         files[role] = record
-    if len(set(namespaces.values())) != len(namespaces):
+    used_namespaces = [record["namespace"] for record in files.values() if record["path"]]
+    if len(set(used_namespaces)) != len(used_namespaces):
         raise ValueError("Each Retarget input must use a unique namespace.")
     context.update({
         "reference_files": files, "reference_namespaces": namespaces,
-        "source_namespace": namespaces["old_animations"],
+        "source_namespace": namespaces["reference_pose"] if not files["old_animations"]["path"] and files["reference_pose"]["path"] else namespaces["old_animations"],
         "target_namespace": namespaces["new_rig"],
         "reference_pose_namespace": namespaces["reference_pose"],
         "new_path": files["new_rig"]["path"],
@@ -661,7 +731,7 @@ def _write_profile(snapshot=None, verify=None):
     }
     manifest_data = {
         "version": 7, "steps": manifest,
-        "general": _normalize_general(source["general"]),
+        "general": _root_general(source["general"]),
         "expanded": expanded,
     }
 
@@ -887,16 +957,31 @@ def _run_card(identifier):
         item = _get_step(identifier)
         if item is None:
             raise ValueError("The selected Retarget module no longer exists.")
-        # Explicit testing is allowed even when the batch Enabled flag is off.
-        general = _general_from_form()
-        _general_context(general, _STATE["context"])
+        owner = item if item["kind"] == "Group" else _get_step(item.get("group_id"))
+        general = _group_general(_root_general_from_form(), owner)
         context = _STATE["context"]
+        if owner is not None and context.get("animation_group_id") != owner["id"]:
+            context.pop("animation_path", None)
+            context.pop("animation_path_override", None)
+            context["animation_loaded"] = False
+        _general_context(general, context)
+        if owner is not None:
+            context["animation_group_id"] = owner["id"]
         if item["kind"] == "Group":
             if not item.get("enabled"):
                 _status("Skip muted group: " + item["name"])
                 return []
             children = [child for child in _sorted_steps()
                         if child.get("group_id") == identifier and child.get("enabled")]
+            if item["data"].get("old_animations_path"):
+                clips = _group_clips(item)
+                if not clips:
+                    _status("No checked files in " + item["name"])
+                    return []
+                if any(child["kind"] == "Save" for child in children):
+                    raise ValueError("Use Run Retarget for a Group containing Save Retarget.")
+                return _run_animation_group(item, children, _root_general_from_form(),
+                                            context, clips, keep_last=True)
             clip = context.get("animation_path_override") or context.get("animation_path")
             if not clip and context.get("old_animations_mode") == "File":
                 clip = context.get("old_animations_path")
@@ -1526,24 +1611,7 @@ class RetargetCard(QtWidgets.QFrame):
 
         self.apply_files = None
         if self.kind == "Group":
-            filter_row = QtWidgets.QHBoxLayout()
-            filter_row.setSpacing(4)
-            label = QtWidgets.QLabel("Apply Files")
-            self.apply_files = QtWidgets.QPlainTextEdit()
-            self.apply_files.setPlainText("\n".join(record.get("apply_files") or []))
-            self.apply_files.setPlaceholderText("All files if empty | one name per line")
-            self.apply_files.setToolTip("Only run for these Old Animation filenames. Separate names by newline, comma or semicolon. Extension optional; exact match, case-insensitive.")
-            self.apply_files.setFixedHeight(self.apply_files.fontMetrics().lineSpacing() * 2
-                                           + int(self.apply_files.document().documentMargin() * 2)
-                                           + self.apply_files.frameWidth() * 2 + 2)
-            self.apply_files.textChanged.connect(_queue_save)
-            filter_row.addWidget(label)
-            filter_row.addWidget(self.apply_files, 1)
-            pick_files = QtWidgets.QPushButton("Pick Files")
-            pick_files.setToolTip("Append selected animation filenames to this module")
-            pick_files.clicked.connect(lambda checked=False: _safe(self._pick_apply_files))
-            filter_row.addWidget(pick_files)
-            detail.addLayout(filter_row)
+            self._build_group_source(detail, record)
 
         fields = [] if self.kind == "Group" else list(_module(self.kind).Fields())
         left_title, left, right_title, right, shared = (
@@ -1587,14 +1655,140 @@ class RetargetCard(QtWidgets.QFrame):
             self.enabled.toggled.connect(_queue_save)
         self.refresh_title(record)
 
-    def _pick_apply_files(self):
-        source = str(_general_from_form().get("old_animations_path") or "")
-        folder = source if os.path.isdir(source) else os.path.dirname(source)
-        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Apply Module to Animation Files", folder, "Animation (*.fbx *.ma *.mb);;All Files (*)")
-        if paths:
-            names = _normalize_apply_files(self.apply_files.toPlainText())
-            self.apply_files.setPlainText("\n".join(_normalize_apply_files(names + paths)))
+    def _build_group_source(self, layout, record):
+        data = dict(_module("Group").DefaultSetting(), **record["data"])
+        layout.addWidget(QtWidgets.QLabel("Old Animations (optional)"))
+        row = QtWidgets.QHBoxLayout()
+        self.group_mode = QtWidgets.QComboBox()
+        self.group_mode.addItems(["File", "Folder"])
+        self.group_mode.setCurrentText(data["old_animations_mode"])
+        row.addWidget(self.group_mode)
+        self.group_path = QtWidgets.QLineEdit(data["old_animations_path"])
+        self.group_path.setPlaceholderText("Empty: run once as a normal Group")
+        self.group_path.setMinimumWidth(0)
+        row.addWidget(self.group_path, 1)
+        browse = QtWidgets.QPushButton("Browse")
+        browse.clicked.connect(lambda checked=False: _safe(lambda:
+            _browse_path(self.group_path, self.group_mode.currentText().lower())))
+        row.addWidget(browse)
+        layout.addLayout(row)
+
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Namespace"))
+        self.group_namespace = QtWidgets.QLineEdit(data["old_animations_namespace"])
+        self.group_namespace.setPlaceholderText("Auto: each filename")
+        row.addWidget(self.group_namespace, 1)
+        row.addWidget(QtWidgets.QLabel("Load As"))
+        self.group_load_mode = QtWidgets.QComboBox()
+        self.group_load_mode.addItems(["Import", "Reference"])
+        self.group_load_mode.setCurrentText(data["old_animations_load_mode"])
+        row.addWidget(self.group_load_mode)
+        layout.addLayout(row)
+
+        self.group_file_panel = QtWidgets.QWidget()
+        box = QtWidgets.QVBoxLayout(self.group_file_panel)
+        box.setContentsMargins(0, 0, 0, 0)
+        tools = QtWidgets.QHBoxLayout()
+        tools.addWidget(QtWidgets.QLabel("Animation Files"))
+        tools.addStretch(1)
+        self.group_count = QtWidgets.QLabel("0 / 0 selected")
+        tools.addWidget(self.group_count)
+        for name, callback in (
+            ("All", lambda checked=False: self._group_check_all(True)),
+            ("None", lambda checked=False: self._group_check_all(False)),
+            ("Refresh", lambda checked=False: self._refresh_group_files()),
+        ):
+            button = QtWidgets.QPushButton(name)
+            button.clicked.connect(callback)
+            tools.addWidget(button)
+        box.addLayout(tools)
+        self.group_files = QtWidgets.QListWidget()
+        self.group_files.setFixedHeight(110)
+        self.group_files.setAlternatingRowColors(True)
+        box.addWidget(self.group_files)
+        layout.addWidget(self.group_file_panel)
+        self.group_folder_key = ""
+        self.group_legacy_filter = list(record.get("apply_files") or [])
+        self._refresh_group_files(excluded=data["old_animations_excluded"])
+        self.group_path.textChanged.connect(self._group_path_changed)
+        self.group_mode.currentIndexChanged.connect(self._group_mode_changed)
+        self.group_namespace.textChanged.connect(_queue_save)
+        self.group_load_mode.currentIndexChanged.connect(_queue_save)
+        self.group_files.itemChanged.connect(self._group_count_changed)
+
+    def _group_mode_changed(self, *args):
+        self.group_path.clear()
+        self.group_namespace.clear()
+        self._refresh_group_files()
+        _queue_save()
+
+    def _group_path_changed(self, path):
+        self.group_namespace.setText(rt.filename_namespace(path, "")
+                                     if self.group_mode.currentText() == "File" else "")
+        self.group_legacy_filter = []
+        self._refresh_group_files()
+        _queue_save()
+
+    def _group_exclusions(self):
+        return [self.group_files.item(i).text() for i in range(self.group_files.count())
+                if self.group_files.item(i).checkState() != QtCore.Qt.Checked]
+
+    def _group_count_changed(self, *args):
+        total = self.group_files.count()
+        self.group_count.setText("{} / {} selected".format(
+            total - len(self._group_exclusions()), total))
+        _queue_save()
+
+    def _group_check_all(self, checked):
+        blocked = self.group_files.blockSignals(True)
+        try:
+            self.group_legacy_filter = []
+            for i in range(self.group_files.count()):
+                self.group_files.item(i).setCheckState(
+                    QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked)
+        finally:
+            self.group_files.blockSignals(blocked)
+        self._group_count_changed()
+
+    def _refresh_group_files(self, excluded=None):
+        folder = self.group_mode.currentText() == "Folder"
+        path = self.group_path.text().strip()
+        key = _animation_folder_key(path) if folder else ""
+        if excluded is None:
+            excluded = self._group_exclusions() if key == self.group_folder_key else []
+        excluded = {name.casefold() for name in excluded}
+        self.group_folder_key = key
+        self.group_file_panel.setVisible(folder)
+        blocked = self.group_files.blockSignals(True)
+        try:
+            self.group_files.clear()
+            if folder and os.path.isdir(path):
+                try:
+                    files = rt.animation_files(path)
+                except (ValueError, OSError):
+                    files = []
+                for clip in files:
+                    name = _animation_filename(clip)
+                    item = QtWidgets.QListWidgetItem(name)
+                    item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
+                    selected = name.casefold() not in excluded and _applies_to_clip(
+                        {"apply_files": self.group_legacy_filter}, clip)
+                    item.setCheckState(QtCore.Qt.Checked if selected else QtCore.Qt.Unchecked)
+                    item.setToolTip(clip)
+                    self.group_files.addItem(item)
+                if files:
+                    self.group_legacy_filter = []
+        finally:
+            self.group_files.blockSignals(blocked)
+        self._group_count_changed()
+
+    def _group_source_settings(self):
+        return {"old_animations_path": self.group_path.text().strip(),
+                "old_animations_mode": self.group_mode.currentText(),
+                "old_animations_namespace": self.group_namespace.text().strip(),
+                "old_animations_load_mode": self.group_load_mode.currentText(),
+                "old_animations_excluded": self._group_exclusions()
+                    if self.group_mode.currentText() == "Folder" else []}
 
     def refresh_title(self, record):
         # The visible name stays unchanged. The unique instance ID is in the tooltip.
@@ -2277,7 +2471,7 @@ class RetargetCard(QtWidgets.QFrame):
 
     def _constraint_match_by_name(self):
         settings = self.settings()["data"]
-        context = _general_context(_general_from_form(), {})
+        context = _general_context(_general_from_form(_get_step(self.identifier).get("group_id")), {})
         pairs = _module("Constraint").MatchByName(settings, context)
         if self.kind == "Connect":
             pairs = [dict(pair, translate=True, rotate=True) for pair in pairs]
@@ -2823,6 +3017,8 @@ class RetargetCard(QtWidgets.QFrame):
             else:
                 value = widget.text()
             values[key] = value
+        if self.kind == "Group":
+            values.update(self._group_source_settings())
         if self.kind == "Bake":
             values = _module("Bake").NormalizeSettings(values)
         elif self.kind in ("SetValue", "Transform", "PoleVector", "CreateJoint"):
@@ -2841,7 +3037,7 @@ class RetargetCard(QtWidgets.QFrame):
         return {"name": name, "order": self.order.value(),
                 "enabled": self.enabled.isChecked() if self.enabled is not None else False,
                 "group_id": record.get("group_id", ""),
-                "apply_files": _normalize_apply_files(self.apply_files.toPlainText()) if self.apply_files is not None else [],
+                "apply_files": list(self.group_legacy_filter) if self.kind == "Group" else [],
                 "data": values}
 
 
@@ -2884,109 +3080,6 @@ def _animation_folder_key(path):
     return os.path.normcase(os.path.abspath(os.path.expanduser(path))) if path else ""
 
 
-def _folder_exclusions():
-    listing = UIs.get("animation_file_list")
-    if listing is None:
-        return []
-    return [listing.item(i).text() for i in range(listing.count())
-            if listing.item(i).checkState() != QtCore.Qt.Checked]
-
-
-def _update_animation_count(*args):
-    listing = UIs.get("animation_file_list")
-    label = UIs.get("animation_file_count")
-    if listing is None or label is None:
-        return
-    total = listing.count()
-    checked = total - len(_folder_exclusions())
-    label.setText("{} / {} selected".format(checked, total))
-    _queue_save()
-
-
-def _set_all_animation_checks(checked):
-    listing = UIs["animation_file_list"]
-    blocked = listing.blockSignals(True)
-    try:
-        state = QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked
-        for index in range(listing.count()):
-            listing.item(index).setCheckState(state)
-    finally:
-        listing.blockSignals(blocked)
-    _update_animation_count()
-
-
-def _refresh_animation_files(*args, excluded=None, restoring=False):
-    """Refresh only the selected folder, preserving unchecked names on refresh."""
-    if UIs.get("building") and not restoring:
-        return
-    panel = UIs.get("animation_file_panel")
-    if panel is None:
-        return
-    mode = UIs.get("general_mode")
-    field = UIs.get("general_fields", {}).get("old_animations_path")
-    folder_mode = mode is not None and mode.currentText() == "Folder"
-    panel.setVisible(folder_mode)
-    listing = UIs["animation_file_list"]
-    path = field.text().strip() if field is not None and folder_mode else ""
-    folder_key = _animation_folder_key(path)
-    same_folder = folder_key == UIs.get("animation_list_folder")
-    if excluded is None:
-        excluded = _folder_exclusions() if same_folder else []
-    excluded = {name.casefold() for name in excluded}
-    UIs["animation_list_folder"] = folder_key
-    blocked = listing.blockSignals(True)
-    try:
-        listing.clear()
-        if folder_mode and os.path.isdir(path):
-            try:
-                files = rt.animation_files(path)
-            except (ValueError, OSError):
-                files = []
-            for file_path in files:
-                name = _animation_filename(file_path)
-                item = QtWidgets.QListWidgetItem(name)
-                item.setFlags(item.flags() | QtCore.Qt.ItemIsUserCheckable)
-                item.setCheckState(QtCore.Qt.Unchecked if name.casefold() in excluded
-                                   else QtCore.Qt.Checked)
-                item.setToolTip(file_path)
-                listing.addItem(item)
-    finally:
-        listing.blockSignals(blocked)
-    _update_animation_count()
-    if not UIs.get("building"):
-        _fit_form_to_contents()
-
-
-def _build_animation_file_list(layout):
-    panel = QtWidgets.QWidget()
-    box = QtWidgets.QVBoxLayout(panel)
-    box.setContentsMargins(0, 0, 0, 0)
-    box.setSpacing(3)
-    row = QtWidgets.QHBoxLayout()
-    row.addWidget(QtWidgets.QLabel("Animation Files"))
-    row.addStretch(1)
-    count = QtWidgets.QLabel("0 / 0 selected")
-    row.addWidget(count)
-    for title, callback in (
-        ("All", lambda checked=False: _set_all_animation_checks(True)),
-        ("None", lambda checked=False: _set_all_animation_checks(False)),
-        ("Refresh", _refresh_animation_files),
-    ):
-        button = QtWidgets.QPushButton(title)
-        button.clicked.connect(callback)
-        row.addWidget(button)
-    box.addLayout(row)
-    listing = QtWidgets.QListWidget()
-    listing.setFixedHeight(125)
-    listing.setAlternatingRowColors(True)
-    listing.itemChanged.connect(_update_animation_count)
-    box.addWidget(listing)
-    UIs.update({"animation_file_panel": panel, "animation_file_list": listing,
-                "animation_file_count": count, "animation_list_folder": ""})
-    layout.addWidget(panel)
-    panel.hide()
-
-
 def _build_general_form(parent):
     """Create scene-level fields above the scrollable module list."""
     section = QtWidgets.QGroupBox("General Settings")
@@ -3002,11 +3095,6 @@ def _build_general_form(parent):
             ("New Rig (.ma / .mb / .fbx)", "new_path", "file"),
             ("New Rig Namespace", "new_namespace", "namespace"),
             ("Load As", "new_load_mode", "load_mode"))),
-        ("Old Animations", (
-            ("Old Animations (File / Folder)", "old_animations_path",
-             "animation_source"),
-            ("Old Animations Namespace", "old_animations_namespace", "namespace"),
-            ("Load As", "old_animations_load_mode", "load_mode"))),
         ("Reference Pose", (
             ("Reference Pose (.ma / .mb / .fbx)", "reference_pose_path",
              "file"),
@@ -3049,79 +3137,56 @@ def _build_general_form(parent):
                     lambda value, path_key=key: _update_filename_namespace(path_key, value))
             field.setMinimumWidth(0)
             field.textChanged.connect(_queue_save)
-            if kind == "animation_source":
-                mode = QtWidgets.QComboBox()
-                mode.addItems(["File", "Folder"])
-                mode.setToolTip("File: one animation. Folder: checked animation files.")
-                line.addWidget(mode)
-                UIs["general_mode"] = mode
-                mode.currentIndexChanged.connect(
-                    lambda _, editor=field: editor.clear())
-                mode.currentIndexChanged.connect(
-                    lambda _, editor=field: _update_filename_namespace(
-                        "old_animations_path", editor.text()))
-                mode.currentIndexChanged.connect(_queue_save)
             line.addWidget(field, 1)
             if kind in ("file", "folder", "animation_source"):
                 button = QtWidgets.QPushButton("Browse")
                 button.setFixedWidth(62)
-                if kind == "animation_source":
-                    button.clicked.connect(
-                        lambda checked=False, editor=field, selector=mode:
-                        _safe(lambda: _browse_path(
-                            editor, selector.currentText().lower())))
-                else:
-                    button.clicked.connect(
-                        lambda checked=False, editor=field, source=kind:
-                        _safe(lambda: _browse_path(editor, source)))
+                button.clicked.connect(
+                    lambda checked=False, editor=field, source=kind:
+                    _safe(lambda: _browse_path(editor, source)))
                 line.addWidget(button)
             layout.addLayout(line)
             UIs["general_fields"][key] = field
-        if title == "Old Animations":
-            _build_animation_file_list(layout)
-            UIs["general_fields"]["old_animations_path"].textChanged.connect(
-                _refresh_animation_files)
-            UIs["general_mode"].currentIndexChanged.connect(_refresh_animation_files)
         section_layout.addWidget(group)
     parent.addWidget(section)
     _set_general_form()
     return section
 
 
-def _general_from_form():
-    """Read all global edits; called only by the main Save action."""
+def _root_general_from_form():
     values = {key: widget.text().strip()
               for key, widget in UIs.get("general_fields", {}).items()}
-    mode = UIs.get("general_mode")
-    if mode is not None:
-        values["old_animations_mode"] = mode.currentText()
     values.update({key: widget.currentText()
                    for key, widget in UIs.get("general_load_modes", {}).items()})
-    if values.get("old_animations_mode") == "Folder":
-        values["old_animations_excluded"] = _folder_exclusions()
-    return _normalize_general(values)
+    return _root_general(values)
+
+
+def _live_group(identifier):
+    group = _get_step(identifier)
+    if group is None or group["kind"] != "Group":
+        return None
+    card = UIs.get("cards", {}).get(identifier)
+    return dict(group, data=dict(group["data"], **card._group_source_settings())) if card else group
+
+
+def _general_from_form(group_id=None):
+    """For object pickers, use the active/selected group's animation namespace."""
+    group = _live_group(group_id or _STATE.get("context", {}).get("animation_group_id"))
+    if group is None:
+        groups = [_live_group(item["id"]) for item in _STATE["steps"] if item["kind"] == "Group"]
+        group = next((item for item in groups if item and item["data"].get("old_animations_path")), None)
+    return _group_general(_root_general_from_form(), group)
 
 
 def _set_general_form():
-    """Restore saved inputs without clearing Old Animations on mode change."""
-    general = _normalize_general(_STATE.get("general"))
+    general = _root_general(_STATE.get("general"))
     prior = UIs.get("building", False)
     UIs["building"] = True
     try:
-        mode = UIs.get("general_mode")
-        if mode is not None:
-            blocked = mode.blockSignals(True)
-            mode.setCurrentText(general["old_animations_mode"])
-            mode.blockSignals(blocked)
         for key, widget in UIs.get("general_fields", {}).items():
             widget.setText(str(general.get(key) or ""))
-        field = UIs.get("general_fields", {}).get("old_animations_namespace")
-        if field is not None:
-            field.setPlaceholderText("Auto: each animation filename" if
-                                     general["old_animations_mode"] == "Folder" else "Auto: filename")
         for key, widget in UIs.get("general_load_modes", {}).items():
             widget.setCurrentText(general[key])
-        _refresh_animation_files(excluded=general["old_animations_excluded"], restoring=True)
     finally:
         UIs["building"] = prior
 
@@ -3384,6 +3449,8 @@ def _load_all(*args):
         }
         try:
             loaded = _read_profile()
+            if loaded is not None:
+                loaded = _migrate_animation_source(loaded)
             if loaded is None:
                 _status("No RetargetData found beside the current Maya scene.")
                 return
@@ -3435,8 +3502,11 @@ def _collect_editor_snapshot():
             raise ValueError("Invalid Retarget card data: " + identifier)
         by_id[identifier].update(settings)
 
-    general = _general_from_form()
-    _general_context(general, {})  # Validate without importing anything.
+    general = _root_general_from_form()
+    _general_context(general, {})  # Validate rig/pose without importing anything.
+    for record in records:
+        if record["kind"] == "Group":
+            _general_context(_group_general(general, record), {})
     snapshot = {
         "steps": records,
         "general": general,
@@ -3466,7 +3536,7 @@ def _verify_saved_profile(path, snapshot):
     }
     if (saved.get("version") != 7 or
             saved.get("steps") != expected_manifest or
-            saved.get("general") != _normalize_general(snapshot["general"]) or
+            saved.get("general") != _root_general(snapshot["general"]) or
             saved.get("expanded") != expected_expanded):
         raise ValueError("Retarget.json does not match saved form settings.")
 
@@ -3752,90 +3822,183 @@ def _open_scene_template(template, original):
         cmds.file(rename=original if original else "untitled")
 
 
-def _run_retarget(*args):
-    """Use the current scene; reopen that same base before each extra clip."""
-    def work():
-        manifest = _saved_execution_steps(True)
-        general = _normalize_general(_STATE["general"])
-        _general_context(general, {})
+def _copy_context(value):
+    # Maya API rotation values are not necessarily deepcopy/pickle compatible.
+    if isinstance(value, dict):
+        return {key: _copy_context(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_context(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_context(item) for item in value)
+    return value
 
-        source = str(general["old_animations_path"] or "").strip()
-        mode = str(general["old_animations_mode"] or "File").title()
-        if mode == "File" and not os.path.isfile(source):
-            raise ValueError("Old Animations File must be an existing file.")
-        if mode == "Folder" and not os.path.isdir(source):
-            raise ValueError("Old Animations Folder must be an existing folder.")
-        # The saved profile still controls modules and asset paths. Checkbox
-        # changes for that same folder apply immediately, without another Save.
-        live = _general_from_form()
-        if UIs.get("general_fields") and (mode == "Folder" or live["old_animations_mode"] == "Folder"):
-            if (mode != live["old_animations_mode"] or
-                    _animation_folder_key(source) != _animation_folder_key(live["old_animations_path"])):
-                raise ValueError("Save the changed Old Animations source before Run Retarget.")
-            if mode == "Folder":
-                general["old_animations_excluded"] = live["old_animations_excluded"]
-        clips = rt.selected_animation_files(source, general["old_animations_excluded"]
-                                            if mode == "Folder" else [])
-        if not clips:
-            raise ValueError("No animation files are checked in Old Animations.")
-        _status("Selected animation files: {}".format(len(clips)))
-        # Validate the actual pipeline of each clip before changing the scene.
-        steps = [_read_instance(item) for item in manifest if any(_applies_to_clip(item, clip) for clip in clips)]
-        plans = [_validate_sequence(True, steps, clip=clip) for clip in clips]
-        for clip in clips:
-            _general_context(general, {"animation_path_override": clip})
+
+def _load_setup_assets(general, context):
+    """Load rig and optional reference pose exactly once before any modules."""
+    rt.load_asset(general["new_path"], context["target_namespace"],
+                  prefer_reference=general.get("new_load_mode") == "Reference")
+    pose = str(general.get("reference_pose_path") or "").strip()
+    if pose:
+        rt.load_asset(pose, context["reference_pose_namespace"],
+                      prefer_reference=general.get("reference_pose_load_mode") == "Reference")
+        context["source_namespace"] = context["reference_pose_namespace"]
+    context.update(new_rig_loaded=True, reference_pose_loaded=bool(pose),
+                   references_loaded=True, animation_loaded=False)
+
+
+def _prepare_target_root(steps, context):
+    if any(item["kind"] == "Rotate" or
+           (item["kind"] == "Scale" and (
+               "scale_target" not in (item.get("data") or {}) or
+               (item.get("data") or {}).get("legacy_root_scale")))
+           for item in steps):
+        context["target_root"] = rt.auto_root(context["target_namespace"])
+
+
+def _run_animation_group(group, children, general, context, clips, keep_last=False):
+    """Each checked clip starts from the same scene/context at group entry."""
+    settings = _group_general(general, group)
+    plans = [_validate_sequence(True, children, clip=clip) for clip in clips]
+    original = cmds.file(query=True, sceneName=True) or ""
+    snapshot, temporary = _scene_template(original, needed=True)
+    baseline = _copy_context(context)
+    results = []
+    success = False
+    try:
+        for index, (clip, plan) in enumerate(zip(clips, plans)):
+            if index:
+                _open_scene_template(snapshot, original)
+            local = _copy_context(baseline)
+            local["animation_path_override"] = clip
+            _general_context(settings, local)
+            local.update(animation_group_id=group["id"], animation_path=clip,
+                         source_namespace_animation=local["reference_namespaces"]["old_animations"],
+                         source_namespace=(local["reference_pose_namespace"]
+                                           if local.get("reference_pose_loaded")
+                                           else local["reference_namespaces"]["old_animations"]),
+                         animation_loaded=False, references_loaded=True)
+            local.pop("output_path", None)
+            local.pop("baked", None)
+            _status("{} | Clip {}/{}: {}".format(group["name"], index + 1, len(clips), clip))
+            rt.load_asset(clip, local["source_namespace_animation"],
+                          prefer_reference=settings["old_animations_load_mode"] == "Reference")
+            local["animation_loaded"] = True
+            _prepare_target_root(plan, local)
+            for child in plan:
+                _run_step(child, local)
+            if any(child["kind"] == "Save" for child in plan) and not local.get("output_path"):
+                raise ValueError("Save Retarget did not create an output.")
+            results.append(local.get("output_path") or clip)
+        success = True
+        if keep_last:
+            context.clear()
+            context.update(local)
+        return results
+    finally:
+        try:
+            if not success or not keep_last:
+                _open_scene_template(snapshot, original)
+                context.clear()
+                context.update(baseline)
+        finally:
+            if temporary is not None:
+                temporary.cleanup()
+
+
+def _run_retarget(*args):
+    """Execute root stages once, and each animation group as its own loop."""
+    def work():
+        manifest = _read_manifest()
+        if manifest is None:
+            raise ValueError("Click Save on the Retarget form before Run Retarget.")
+        records = _migrate_animation_source(_validate_entries([
+            _read_instance(item) for item in manifest]))
+        general = _root_general(_STATE["general"])
+        context = _general_context(general, {"batch": True, "pre_bake": True})
         rt.ensure_file(general["new_path"])
-        pose = str(general.get("reference_pose_path") or "").strip()
+        pose = general.get("reference_pose_path")
         if pose:
             rt.ensure_file(pose)
-        save_enabled = any(item["kind"] == "Save" for plan in plans for item in plan)
-        if save_enabled and not str(general["output_folder"]).strip():
+
+        stages = []
+        save_enabled = False
+        for item in records:
+            if item.get("group_id") or not item.get("enabled") or item["kind"] == "Note":
+                continue
+            if item["kind"] != "Group":
+                stages.append((item, None, None))
+                save_enabled |= item["kind"] == "Save"
+                continue
+            # Module order and source path are saved; live checkboxes for the
+            # same folder can be changed without rewriting the profile.
+            live = _live_group(item["id"])
+            if live:
+                saved_data, live_data = item["data"], live["data"]
+                if (saved_data.get("old_animations_mode") != live_data.get("old_animations_mode")
+                    or _animation_folder_key(saved_data.get("old_animations_path", "")) !=
+                       _animation_folder_key(live_data.get("old_animations_path", ""))):
+                    raise ValueError("Save the changed animation source in Group " + item["name"])
+                item = dict(item, data=dict(saved_data,
+                            old_animations_excluded=live_data.get("old_animations_excluded", [])))
+            children = [child for child in records if child.get("group_id") == item["id"]
+                        and child.get("enabled")]
+            clips = _group_clips(item)
+            if clips is not None:
+                if not clips:
+                    _status("Skip Group {}: no checked animations".format(item["name"]))
+                    continue
+                for clip in clips:
+                    _general_context(_group_general(general, item),
+                                     {"animation_path_override": clip})
+                    _validate_sequence(True, children, clip=clip)
+                save_enabled |= any(child["kind"] == "Save" for child in children)
+            else:
+                _validate_sequence(True, children)
+                save_enabled |= any(child["kind"] == "Save" for child in children)
+            stages.append((item, children, clips))
+        if not stages:
+            _status("No enabled Retarget stages or checked animations.")
+            return []
+        if save_enabled and not general.get("output_folder"):
             raise ValueError("Set Output Folder when Save Retarget is enabled.")
+        # Save requires an animation context and must live in a looping Group.
+        for item, children, clips in stages:
+            if clips is None and (item["kind"] == "Save" or
+                    any(child["kind"] == "Save" for child in children or [])):
+                raise ValueError("Move Save Retarget inside a Group with an animation source.")
 
         original = cmds.file(query=True, sceneName=True) or ""
         if not _confirm_scene_objects(_current_scene_objects()):
             return []
-
-        # Processing a folder reopens the same original scene between clips.
-        # If the current scene is unnamed/modified, export a temporary copy
-        # rather than discarding unsaved contents or requiring a manual Save.
-        template, temporary = _scene_template(
-            original, needed=(len(clips) > 1 or save_enabled))
+        template, temporary = _scene_template(original, needed=True)
         completed = []
-        saved_count = 0
         success = False
         try:
-            for index, clip in enumerate(clips):
-                _status("Clip {}/{}: {}".format(index + 1, len(clips), clip))
-                if index:
-                    _status("Reopening base scene: " + str(template))
-                    _open_scene_template(template, original)
-                plan = plans[index]
-                for item in manifest:
-                    if not _applies_to_clip(item, clip):
-                        _status("Skip {}: {}".format(item["name"], _animation_filename(clip)))
-                output = _process_clip(general, clip, plan)
-                completed.append(output or clip)
-                if output:
-                    saved_count += 1
+            _load_setup_assets(general, context)
+            for index, (item, children, clips) in enumerate(stages):
+                if children is None:
+                    _prepare_target_root([item], context)
+                    _run_step(item, context)
+                elif clips is None:
+                    _prepare_target_root(children, context)
+                    for child in _validate_sequence(True, children):
+                        _run_step(child, context)
+                else:
+                    # Intermediate groups restore their entry scene. The last
+                    # no-save group leaves its last clip visible for inspection.
+                    keep_last = index == len(stages) - 1 and not save_enabled
+                    completed.extend(_run_animation_group(
+                        item, children, general, context, clips, keep_last=keep_last))
             success = True
         finally:
             try:
-                # Successful no-Save runs leave the last result in Maya.
-                # With Save, or on failure, restore the original scene if
-                # a restorable base exists; never create an empty scene.
-                if (save_enabled or not success) and template:
+                if save_enabled or not success:
                     _open_scene_template(template, original)
             finally:
                 if temporary is not None:
                     temporary.cleanup()
-                _STATE["context"] = {}
-        if save_enabled:
-            _status("Retarget complete: {} clip(s) processed, {} scenes saved.".format(
-                len(completed), saved_count))
-        else:
-            _status("Retarget complete: {} clip(s) processed.".format(
-                len(completed)))
+                _STATE["context"] = {} if save_enabled or not success else context
+        _status("Retarget complete: {} animation file(s) processed.".format(len(completed)))
         return completed
     return _run_exclusive(lambda: _quiet_file_run(work))
 
@@ -3860,7 +4023,14 @@ def CreateUI(data):
                    "general": _general_defaults(),
                    "expanded": {}, "selected_id": None, "dirty": False})
     loaded = _read_profile()
-    _STATE["steps"] = loaded if loaded is not None else _default_steps()
+    if loaded is not None:
+        loaded = _migrate_animation_source(loaded)
+    if loaded is None:
+        defaults = _default_steps()
+        owner = _new_step("Group", 0)
+        owner["name"] = "Old Animations"
+        loaded = [owner] + [dict(item, group_id=owner["id"]) for item in defaults]
+    _STATE["steps"] = loaded
     _STATE["expanded"] = {
         step["id"]: step["kind"] == "Group" for step in _STATE["steps"]
     }
@@ -3940,8 +4110,7 @@ def CreateUI(data):
         elif label == "Run Retarget":
             button.setObjectName("RetargetRun")
             button.setToolTip(
-                "Process the selected animation file or checked files in the "
-                "Old Animations folder, then save outputs when enabled.")
+                "Run root modules once; loop checked animation files inside each Group.")
         button.clicked.connect(function)
         action_row.addWidget(
             button, 2 if label in ("Reload Current Scene",
