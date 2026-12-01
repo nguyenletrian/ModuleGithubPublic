@@ -427,10 +427,15 @@ def _selectedCurveControls():
         nodeType = cmds.nodeType(node)
         if nodeType == "nurbsCurve":
             node = (cmds.listRelatives(node, parent=True, fullPath=True) or [None])[0]
-        elif nodeType != "transform":
+        elif nodeType not in ("transform", "joint") and not cmds.objectType(
+                node, isAType="transform"):
             continue
-        if node and node not in controls:
-            controls.append(node)
+        if node:
+            # Maya may return a short or partially qualified DAG name even
+            # when the selection refers to a shape/component.
+            paths = cmds.ls(node, long=True) or []
+            if len(paths) == 1 and paths[0] not in controls:
+                controls.append(paths[0])
     return controls
 
 
@@ -580,12 +585,36 @@ def RebuildCurveShape(ctrl, curveChild, curveData, oldShape=None):
 
 
 def _resolveCurveControl(saved):
-    exact = cmds.ls(saved, long=True, type="transform") or []
+    def transforms(name):
+        return [node for node in (cmds.ls(name, long=True) or [])
+                if cmds.objectType(node, isAType="transform")]
+    exact = transforms(saved)
     if len(exact) == 1:
         return exact[0]
     leaf = saved.rsplit("|", 1)[-1]
-    matches = cmds.ls(leaf, long=True, type="transform") or []
+    matches = transforms(leaf)
     return matches[0] if len(matches) == 1 else None
+
+
+def _selectedCurveRecord(ctrl, data):
+    """Resolve saved data from the selected control, not the other way around."""
+    if ctrl in data:
+        return ctrl
+    leaf = ctrl.rsplit("|", 1)[-1]
+    candidates = [name for name in data if name.rsplit("|", 1)[-1] == leaf]
+    # A saved short/partial path can already identify this exact DAG node.
+    exact = [name for name in candidates if ctrl in (
+        cmds.ls(name, long=True) or []) and len(cmds.ls(name, long=True) or []) == 1]
+    if len(exact) == 1:
+        return exact[0]
+    if len(candidates) == 1:
+        saved = candidates[0]
+        live = cmds.ls(saved, long=True) or []
+        # An old path may no longer exist after AS rebuild. Never steal data
+        # from an existing different controller with the same short name.
+        if not live or ctrl in live:
+            return saved
+    return None
 
 
 def _matchCurveShapes(ctrl, saved):
@@ -625,12 +654,24 @@ def _importCurveData(filePath):
         return 0
 
     selected = _selectedCurveControls()
-    allowed = None if selected is None else set(selected)
     resolved = {}
-    for saved, record in data.items():
-        ctrl = _resolveCurveControl(saved)
-        if ctrl and (allowed is None or ctrl in allowed):
-            resolved.setdefault(ctrl, []).append((saved, record))
+    if selected is None:
+        for saved, record in data.items():
+            ctrl = _resolveCurveControl(saved)
+            if ctrl:
+                resolved.setdefault(ctrl, []).append((saved, record))
+    else:
+        for ctrl in selected:
+            saved = _selectedCurveRecord(ctrl, data)
+            if saved is None:
+                cmds.warning("ControlShape: no matching saved data for " + ctrl)
+                continue
+            resolved[ctrl] = [(saved, data[saved])]
+        print("[ControlShape] Selected {} controller(s), matched {}.".format(
+            len(selected), len(resolved)))
+        if not resolved:
+            cmds.warning("ControlShape: no selected controller matched " + filePath)
+            return 0
 
     count = 0
     originalSelection = cmds.ls(selection=True, long=True) or []
