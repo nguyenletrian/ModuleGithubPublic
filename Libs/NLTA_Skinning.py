@@ -151,38 +151,12 @@ def EnsureSkinSession(node=None, warn=True):
 
 
 def EnsurePaintContext(mesh=None):
-    """Enter Maya's real Paint Skin Weights tool, not generic Paint Attributes."""
-    session = EnsureSkinSession(mesh) if mesh else EnsureSkinSession()
-    if not session:
-        return False
-
+    """Check the active Paint Skin context without changing tool or submode."""
     context = "artAttrSkinContext"
-    initialized = cmds.artAttrSkinPaintCtx(context, exists=True)
-    tool = (cmds.artAttrSkinPaintCtx(context, query=True, whichTool=True)
-            if initialized else None)
-
-    # A bare artAttrSkinPaintCtx context is NOT equivalent to Maya's
-    # ArtPaintSkinWeightsTool: the latter installs the skin-specific callbacks.
-    if not initialized or tool != "skinWeights" or cmds.currentCtx() != context:
-        mel.eval("ArtPaintSkinWeightsTool;")
-    if not cmds.artAttrSkinPaintCtx(context, exists=True):
-        cmds.warning("Paint Skin Weights context was not initialized.")
-        return False
-    cmds.artAttrSkinPaintCtx(
-        context, edit=True, whichTool="skinWeights", skinPaintMode=1)
-
-    active = GetActivePaintJoint(session["skinCluster"])
-    if not active:
-        joints = session["joints"] or []
-        active = next((joint for joint in joints
-                       if cmds.objExists(joint + ".liw")
-                       and not cmds.getAttr(joint + ".liw")), None)
-        active = active or (joints[0] if joints else None)
-        if active:
-            ActiveJoint(session["mesh"], active)
-    if active:
-        cmds.artAttrSkinPaintCtx(context, edit=True, influence=active)
-    return True
+    return bool(cmds.currentCtx() == context
+                and cmds.artAttrSkinPaintCtx(context, exists=True)
+                and cmds.artAttrSkinPaintCtx(context, query=True,
+                                             whichTool=True) == "skinWeights")
 
 
 def _SelectNativePaintInfluence(joint):
@@ -266,7 +240,8 @@ def SelectPaintInfluence(mesh, joint):
                      .format(joint, skin or mesh))
         return False
     if not EnsurePaintContext(mesh):
-        return False
+        # Outside Paint Skin, update the active influence without opening it.
+        return ActiveJoint(mesh, bound)
 
     # Use Maya's influence setter, but not artSkinRevealSelected: the latter
     # can leave several native influence rows highlighted.
@@ -587,7 +562,6 @@ def unlock(*arr):
         cmds.warning("Selected joints are not influences of the active skinCluster.")
         return
 
-    cmds.select(session["mesh"], r=True)
     singleUnlock(joints)
     SelectPaintInfluence(session["mesh"], joints[0])
 
@@ -664,7 +638,6 @@ def UnlockTwoJoints(*arr):
         return
     jointA = _BoundJoint(skin, jointA, joints)
     jointB = _BoundJoint(skin, jointB, joints)
-    cmds.select(mesh, r=True)
     SelectPaintInfluence(mesh, jointB)
     return jointA, jointB
 
@@ -706,7 +679,6 @@ def UnlockInfluenceJoints(*arr):
     if not active:
         return
 
-    cmds.select(mesh, r=True)
     SelectPaintInfluence(mesh, active)
     return unlocked
 
@@ -839,10 +811,9 @@ def IsolateEffectVertex(*args, **kwargs):
     if not vertexs:
         cmds.warning("Isolate: no vertices weighted to {}.".format(jointActive))
         return
-    cmds.setToolTo("selectSuperContext")
+    selection = cmds.ls(selection=True, long=True) or []
     try:
-        cmds.select(clear=True)
-        cmds.select(vertexs, add=True)
+        cmds.select(vertexs, replace=True)
         panelCurrent = cmds.getPanel(withFocus=True)
         if not panelCurrent:
             cmds.warning("Isolate: no active model panel.")
@@ -856,8 +827,10 @@ def IsolateEffectVertex(*args, **kwargs):
         global _NLTA_ISOLATE_PANEL
         _NLTA_ISOLATE_PANEL = panelCurrent
     finally:
-        cmds.select(mesh, replace=True)
-        EnsurePaintContext(mesh)
+        if selection:
+            cmds.select(selection, replace=True)
+        else:
+            cmds.select(clear=True)
 
 
 def UnIsolateEffectVertex(*args, **kwargs):

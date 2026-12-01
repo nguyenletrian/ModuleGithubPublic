@@ -1530,68 +1530,18 @@ class SkinningBoard(QtWidgets.QWidget):
         self.mesh_toggle.setArrowType(
             QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
 
-    def activate_paint(self, quiet=False):
-        """Enter Paint Skin context without opening Maya Paint Tool Settings."""
-        import NLTA_Skinning
-        ensure = getattr(NLTA_Skinning, "EnsurePaintContext", None)
-        if not callable(ensure):
-            cmds.warning(
-                "NLTA Skinning library is outdated: {}. "
-                "Reinstall NLTA with AutoInstall.py and reopen Skinning."
-                .format(getattr(NLTA_Skinning, "__file__", "<unknown>")))
-            return False
-        # A non-skin action (e.g. Clear Skins or export) can leave no skin in
-        # the scene. Do not open Tool Settings or warn in that situation.
-        if quiet and not NLTA_Skinning.EnsureSkinSession(warn=False):
-            return False
-        was_painting = cmds.currentCtx() == "artAttrSkinContext"
-        if not ensure():
-            return False
-        if not was_painting:
-            import NLTA_Brush
-            NLTA_Brush.loadUi()
-        return True
-
     def dispatch(self, action_id, callback):
-        # Selection and file operations must not activate Paint Skin.
-        if action_id in ("proxy/proxy/Proxy", "proxy/proxy/Proxy X",
-                         "proxy/proxy/Copy Proxy", "proxy/proxy/Paste Proxy",
-                         "weight/switch/Copy Weight", "skin/bind/Copy Skin",
-                         "files/io/Import Skin", "files/io/Import Existing",
-                         "files/io/Import Folder", "files/io/Quick Import"):
-            return callback()
-
-        # Only enter Paint Skin for actions that actually require its context.
-        # Preserve the legacy return-to-paint behavior when the artist was
-        # already using Paint Skin, but never enter it after unrelated actions.
-        was_painting = cmds.currentCtx() == "artAttrSkinContext"
-        needs_paint = (
-            action_id.startswith("weight/increment/") or
-            action_id == "weight/switch/S Brush" or
-            action_id in {
-                "weight/switch/Smooth", "weight/switch/Flood",
-                "weight/switch/Pick Value", "skin/bind/Prune"
-            }
-        )
-        run_callback = True
+        # Never enter/re-enter Paint Skin or change its selection submode.
+        # Each operation uses the current Maya context and its own inputs.
         try:
             if action_id == "paint/max/Check":
                 return callback(maxValue=self.max_influences.value())
             if action_id == "paint/max/Fix":
                 return callback(maxInfluence=self.max_influences.value())
-            if needs_paint and cmds.currentCtx() != "artAttrSkinContext":
-                if not self.activate_paint():
-                    run_callback = False
-                    return
             return callback()
         finally:
-            if run_callback:
-                # Use only the Artisan paint context: never launch native
-                # ArtPaintSkinWeightsToolOptions or the Tool Settings window.
-                if was_painting and cmds.currentCtx() != "artAttrSkinContext":
-                    self.activate_paint(quiet=True)
-                if action_id.startswith(("paint/locks/", "skin/bind/")):
-                    self.influences.refresh()
+            if action_id.startswith(("paint/locks/", "skin/bind/")):
+                self.influences.refresh()
 
     def showEvent(self, event):
         QtWidgets.QWidget.showEvent(self, event)

@@ -29,7 +29,7 @@ def _skinPaintContext():
     """Use the existing Artisan paint context without opening Tool Settings."""
     context = "artAttrSkinContext"
     if not cmds.artAttrSkinPaintCtx(context, exists=True):
-        cmds.warning("Skinning: Paint Skin context is not initialized.")
+        cmds.warning("Skinning: open Paint Skin Weights manually first.")
         return None
     return context
 
@@ -40,8 +40,7 @@ def _setBrushValue(value, operation):
     if not context:
         return False
     cmds.artAttrSkinPaintCtx(
-        context, edit=True, skinPaintMode=1,
-        selectedattroper=operation, stampProfile="solid",
+        context, edit=True, selectedattroper=operation, stampProfile="solid",
         minvalue=-1.0, value=float(value), opacity=1.0)
     return True
 
@@ -59,12 +58,14 @@ def AddWeight(value, *arr):
 def smooth(value, *arr):
     context = _skinPaintContext()
     if context:
-        cmds.artAttrSkinPaintCtx(context, edit=True, skinPaintMode=1,
-                                 stampProfile=value, selectedattroper="smooth")
+        cmds.artAttrSkinPaintCtx(context, edit=True, stampProfile=value, selectedattroper="smooth")
 
 
 def pickValue(*arr):
     context = _skinPaintContext()
+    if context and cmds.currentCtx() != context:
+        cmds.warning("Skinning: enter Paint Skin Weights manually to pick a value.")
+        return
     if context:
         cmds.artAttrSkinPaintCtx(context, edit=True, selectedattroper="absolute",
                                  pickValue=True, opacity=1)
@@ -72,9 +73,11 @@ def pickValue(*arr):
 
 def flood(*arr):
     context = _skinPaintContext()
+    if context and cmds.currentCtx() != context:
+        cmds.warning("Skinning: enter Paint Skin Weights manually to flood.")
+        return
     if context:
-        cmds.artAttrSkinPaintCtx(context, edit=True, skinPaintMode=1,
-                                 clear=True)
+        cmds.artAttrSkinPaintCtx(context, edit=True, clear=True)
 
 
 def CopyWeight(*arr, registerRepeat=True):

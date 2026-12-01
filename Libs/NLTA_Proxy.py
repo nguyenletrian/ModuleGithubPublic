@@ -90,18 +90,22 @@ def createProxy(axis, *arr):
 
 
 def copyProxy(*arr):
-    global session
-    selection = cmds.ls(selection=True)
-    if cmds.objectType(selection[0]) == "mesh":
-        mel.eval('ConvertSelectionToVertices;')
-        vertex = cmds.ls(selection=True,flatten=True)
-        parentName = selection[0].split(".")[0]
-        cmds.select(parentName)
-    elif cmds.objectType(selection[0]) == "transform":
-        vertex = cmds.ls(selection[0]+".vtx[*]",flatten=True)
-        parentName = selection[0]
-    session["vertex"] = vertex
-    session["mesh"] = parentName
+    selection = cmds.ls(selection=True, long=True) or []
+    if not selection:
+        cmds.warning("Select a proxy mesh or components.")
+        return
+    converted = cmds.polyListComponentConversion(selection, toVertex=True) or []
+    vertices = cmds.ls(converted, flatten=True, long=True) if converted else []
+    if not vertices:
+        cmds.warning("No proxy vertices found.")
+        return
+    mesh = vertices[0].split(".vtx[", 1)[0]
+    if any(v.split(".vtx[", 1)[0] != mesh for v in vertices):
+        cmds.warning("Copy Proxy requires vertices from one mesh.")
+        return
+    session["vertex"] = vertices
+    session["mesh"] = mesh
+
 
 """
 def pastProxy(*arr):
@@ -274,13 +278,7 @@ def _copySkinSelected(sourceSkin, targetSkin, targetMesh, vertices):
         )
 
     try:
-        # Chọn 2 mesh ở object mode.
-        cmds.select(
-            sourceTransform,
-            targetTransform,
-            replace=True
-        )
-
+        # Explicit skinClusters: no object-mode selection required.
         # Copy skin weight thông thường.
         # Không sử dụng selectedComponents.
         cmds.copySkinWeights(
