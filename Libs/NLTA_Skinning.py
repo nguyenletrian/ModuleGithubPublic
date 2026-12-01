@@ -607,13 +607,31 @@ def addUnlockUp(*arr):
     SelectPaintInfluence(session["mesh"], parentJoint)
 
 def _PaintAfterVertexUnlock(mesh, joint):
-    """Only Unlock 2 / Unlock Affect explicitly enter Paint Skin mode."""
-    cmds.select(mesh, replace=True)
-    if not EnsurePaintContext(mesh):
+    """Only Unlock 2 / Unlock Affect explicitly leave vertex selection."""
+    context = "artAttrSkinContext"
+    # Paint Skin Select and Paint share one Maya context. Reinitialize when
+    # leaving a vertex selection instead of treating that context as ready.
+    if (not EnsurePaintContext(mesh)
+            or cmds.artAttrSkinPaintCtx(context, query=True, skinPaintMode=True) != 1
+            or cmds.selectMode(query=True, component=True)):
+        cmds.setToolTo("selectSuperContext")
+        cmds.selectMode(object=True)
+        cmds.select(mesh, replace=True)
         mel.eval("ArtPaintSkinWeightsTool;")
-    if EnsurePaintContext(mesh):
-        cmds.artAttrSkinPaintCtx("artAttrSkinContext", edit=True, skinPaintMode=1)
-    return SelectPaintInfluence(mesh, joint)
+    else:
+        cmds.select(mesh, replace=True)
+    if not cmds.artAttrSkinPaintCtx(context, exists=True):
+        cmds.warning("NLTA: Paint Skin Weights context did not initialize.")
+        return False
+    cmds.artAttrSkinPaintCtx(context, edit=True, skinPaintMode=1)
+    result = SelectPaintInfluence(mesh, joint)
+    # Native influence callbacks can change the submode. Set Paint last.
+    cmds.artAttrSkinPaintCtx(context, edit=True, skinPaintMode=1)
+    if (cmds.currentCtx() != context
+            or cmds.artAttrSkinPaintCtx(context, query=True, skinPaintMode=True) != 1):
+        cmds.warning("NLTA: unable to leave vertex selection for Paint Skin.")
+        return False
+    return result
 
 
 def UnlockTwoJoints(*arr):
