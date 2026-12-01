@@ -143,6 +143,30 @@ def _getSkin(mesh):
     return skins[0]
 
 
+def _proxyInfluencePaths(skin):
+    selection = om.MSelectionList()
+    selection.add(skin)
+    skinFn = oma.MFnSkinCluster(selection.getDependNode(0))
+    return [dag.fullPathName() for dag in skinFn.influenceObjects()]
+
+
+def _ensureProxyInfluences(sourceSkin, targetSkin):
+    """Add every missing source influence, with zero initial weight."""
+    sourceJoints = _proxyInfluencePaths(sourceSkin)
+    targetJoints = set(_proxyInfluencePaths(targetSkin))
+    missing = [joint for joint in sourceJoints if joint not in targetJoints]
+    for joint in missing:
+        # Influence lock is shared by skins using the same joint.
+        plug = joint + ".liw"
+        locked = bool(cmds.getAttr(plug)) if cmds.objExists(plug) else False
+        cmds.skinCluster(targetSkin, edit=True, addInfluence=joint,
+                         weight=0.0, lockWeights=locked)
+    if missing:
+        print("[NLTA] Paste Proxy: added {} influences to {}".format(
+            len(missing), targetSkin))
+    return missing
+
+
 def _copySkinSelected(sourceSkin, targetSkin, targetMesh, vertices):
     import maya.api.OpenMaya as om
     import maya.api.OpenMayaAnim as oma
@@ -205,14 +229,6 @@ def _copySkinSelected(sourceSkin, targetSkin, targetMesh, vertices):
 
     meshFn = om.MFnMesh(meshPath)
 
-    # Lấy skinCluster đích.
-    skinSelection = om.MSelectionList()
-    skinSelection.add(targetSkin)
-
-    skinFn = oma.MFnSkinCluster(
-        skinSelection.getDependNode(0)
-    )
-
     # Danh sách vertex sẽ nhận weight mới.
     selectedIds = set()
 
@@ -227,6 +243,13 @@ def _copySkinSelected(sourceSkin, targetSkin, targetMesh, vertices):
 
     if min(selectedIds) < 0 or max(selectedIds) >= meshFn.numVertices:
         raise RuntimeError("Vertex index out of range.")
+
+    # Add influences BEFORE taking the backup: its column count must
+    # include the new influences (zero weight outside the selected region).
+    _ensureProxyInfluences(sourceSkin, targetSkin)
+    skinSelection = om.MSelectionList()
+    skinSelection.add(targetSkin)
+    skinFn = oma.MFnSkinCluster(skinSelection.getDependNode(0))
 
     # Những vertex cần giữ nguyên skin weight.
     excludedIds = [
@@ -276,6 +299,7 @@ def _copySkinSelected(sourceSkin, targetSkin, targetMesh, vertices):
             noMirror=True,
             surfaceAssociation="closestPoint",
             influenceAssociation=[
+                "name",
                 "closestJoint",
                 "oneToOne"
             ]
@@ -358,6 +382,7 @@ def pastProxy(*arr):
             for targetMesh in selection:
 
                 targetSkin = _getSkin(targetMesh)
+                _ensureProxyInfluences(sourceSkin, targetSkin)
 
                 cmds.copySkinWeights(
                     sourceSkin=sourceSkin,
@@ -365,6 +390,7 @@ def pastProxy(*arr):
                     noMirror=True,
                     surfaceAssociation="closestPoint",
                     influenceAssociation=[
+                        "name",
                         "closestJoint",
                         "oneToOne"
                     ]
