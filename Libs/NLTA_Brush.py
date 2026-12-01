@@ -78,34 +78,14 @@ def flood(*arr):
 
 
 def CopyWeight(*arr):
-    mel.eval(r'''
-        if (!`exists NLTA_CopyWeight`)
-        {
-            global proc NLTA_CopyWeight()
-            {
-                string $sel[] = `ls -os -fl`;
-                if (size($sel) < 2)
-                {
-                    warning "Select one source vertex and one or more destination vertices.";
-                    return;
-                }
-                string $source = $sel[0];
-                select -r $source;
-                CopyVertexSkinWeights;
-
-                select -cl;
-                for ($i = 1; $i < size($sel); $i++)
-                {
-                    select -add $sel[$i];
-                }
-                PasteVertexSkinWeights;
-            }
-        }
-        NLTA_CopyWeight();
-        repeatLast
-            -ac "NLTA_CopyWeight"
-            -acl "Copy Vertex Weight";
-    ''')
+    """Copy the first selected vertex to the remaining vertices."""
+    vertices = cmds.ls(orderedSelection=True, flatten=True, long=True) or []
+    count = NLTA_Skinning.CopyVertexWeights(vertices)
+    if count:
+        cmds.repeatLast(
+            addCommand='python("import NLTA_Brush; NLTA_Brush.CopyWeight()")',
+            addCommandLabel="Copy Vertex Weight")
+    return count
 
 
 def SwitchBrush(*arr):

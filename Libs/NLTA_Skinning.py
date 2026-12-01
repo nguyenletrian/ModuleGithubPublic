@@ -380,6 +380,95 @@ def SetVertexWeights(skinCluster, vert, weightDict):
         return
     cmds.skinPercent(skinCluster, vert, transformValue=list(weightDict.items()))
 
+def CopyVertexWeights(vertices):
+    """Copy exact vertex weights across skinClusters without paint clipboard."""
+    vertices = list(dict.fromkeys(vertices or []))
+    if len(vertices) < 2 or any(not re.search(r"\.vtx\[\d+\]$", v) for v in vertices):
+        cmds.warning("Select one source vertex and one or more destination vertices.")
+        return 0
+
+    # Resolve each mesh independently; never use the cached paint session.
+    meshes = {}
+    for vertex in vertices:
+        mesh = vertex.split(".", 1)[0]
+        if mesh not in meshes:
+            skin = GetSkinCluster(mesh)
+            if not skin:
+                cmds.warning("Copy Weight: no skinCluster on " + mesh)
+                return 0
+            meshes[mesh] = skin
+
+    source = vertices[0]
+    sourceSkin = meshes[source.split(".", 1)[0]]
+    def influences(skin):
+        return [dag.fullPathName()
+                for dag in getSkinClusterFn(skin).influenceObjects()]
+
+    sourceWeights = {
+        joint: cmds.skinPercent(sourceSkin, source, query=True, transform=joint)
+        for joint in influences(sourceSkin)
+    }
+    if not sourceWeights or sum(sourceWeights.values()) <= 0:
+        cmds.warning("Copy Weight: source vertex has no positive skin weights.")
+        return 0
+
+    destinations = {}
+    for vertex in vertices[1:]:
+        skin = meshes[vertex.split(".", 1)[0]]
+        destinations.setdefault(skin, []).append(vertex)
+
+    # Validate every destination before writing any weights.
+    plans = {}
+    settings = {}
+    for skin, targets in destinations.items():
+        bound = influences(skin)
+        missing = [joint for joint, value in sourceWeights.items()
+                   if value > 0 and joint not in bound]
+        for joint in missing:
+            if cmds.nodeType(joint) != "joint":
+                cmds.warning("Copy Weight: missing non-joint influence " + joint)
+                return 0
+        plans[skin] = (targets, missing)
+        for plug in (skin + ".maintainMaxInfluences", skin + ".normalizeWeights"):
+            settings[plug] = cmds.getAttr(plug)
+        for joint in bound + missing:
+            plug = joint + ".liw"
+            if cmds.objExists(plug):
+                settings[plug] = cmds.getAttr(plug)
+
+    for plug, old in settings.items():
+        if old and not cmds.getAttr(plug, settable=True):
+            cmds.warning("Copy Weight: cannot temporarily unlock " + plug)
+            return 0
+
+    # Use undoable Maya commands and preserve all influence lock/skin settings.
+    changed = []
+    cmds.undoInfo(openChunk=True, chunkName="Copy Vertex Weight")
+    try:
+        for plug, old in settings.items():
+            if old:
+                cmds.setAttr(plug, 0)
+                changed.append(plug)
+        for skin, (targets, missing) in plans.items():
+            for joint in missing:
+                cmds.skinCluster(skin, edit=True, addInfluence=joint,
+                                 weight=0.0, lockWeights=False)
+            values = [(joint, sourceWeights.get(joint, 0.0))
+                      for joint in influences(skin)]
+            cmds.skinPercent(skin, targets, transformValue=values,
+                             normalize=False)
+    finally:
+        try:
+            for plug in reversed(changed):
+                cmds.setAttr(plug, settings[plug])
+        finally:
+            cmds.undoInfo(closeChunk=True)
+
+    print("[NLTA] Copied vertex weights to {} vertex(es) on {} skinCluster(s).".format(
+        len(vertices) - 1, len(destinations)))
+    return len(vertices) - 1
+
+
 def GetJointsWeight(data):
     skinCluster = data["skinCluster"]
     vert = data["vert"]
