@@ -1292,7 +1292,7 @@ def _SkinComponentCount(shape):
 def _ImportSkinWeights(folder, transformName, transform, skinName, influences, extraInfluences):
     # Prevent intermediate normalization and influence limits from changing XML weights.
     saved = {}
-    changes = [(skinName + ".obeyMaxInfluences", 0),
+    changes = [(skinName + ".maintainMaxInfluences", 0),
                (skinName + ".normalizeWeights", 0)]
     for joint in influences:
         plug = joint + ".liw"
@@ -1362,16 +1362,26 @@ def ImportAllSkinUrl(folder, keepHistory, *arr, geometry=None):
         existing = _SkinGeometryCluster(transform)
         isSurface = cmds.nodeType(shape) == "nurbsSurface"
         validJoints = []
+        ambiguous = False
+        missingJoints = []
         for joint in joints:
             matches = cmds.ls(joint, long=True) or []
             matches = [node for node in matches if cmds.nodeType(node) in ("joint", "transform")]
-            if len(matches) != 1:
-                cmds.warning("Missing or ambiguous skin influence: " + joint)
+            if not matches:
+                cmds.warning("Skipping missing skin influence: " + joint)
+                missingJoints.append(joint)
+            elif len(matches) > 1:
+                cmds.warning("Ambiguous skin influence: " + joint)
+                ambiguous = True
             else:
                 validJoints.append(matches[0])
-        if len(validJoints) != len(joints) or len(set(validJoints)) != len(joints):
+        if ambiguous or not validJoints or len(set(validJoints)) != len(validJoints):
+            cmds.warning("No unambiguous skin import for " + transform)
             skipped += 1
             continue
+        if missingJoints:
+            cmds.warning("{}: {} missing influence(s); remaining weights will be normalized."
+                         .format(transform, len(missingJoints)))
         extraInfluences = []
         if keepHistory or (isSurface and existing):
             if not existing:
