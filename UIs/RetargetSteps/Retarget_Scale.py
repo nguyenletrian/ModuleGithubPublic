@@ -4,6 +4,7 @@ Each side independently chooses New Rig, Animation or Reference Pose.
 A separate scale destination picks one object and maps X/Y/Z scale attributes.
 """
 import math
+import re
 
 import maya.cmds as cmds
 import NLTA_RetargetV2 as rt
@@ -73,18 +74,29 @@ def Run(settings, context):
                  context.get("source_namespace") or _namespace("Anim", context))
     target_ns = _namespace(target_role, context)
     def reference_point(namespace, value):
-        """Accept a transform/joint pivot or a single mesh vertex position."""
+        """Resolve a transform pivot, mesh vertex or NURBS CV in this asset."""
         name = str(value or "").strip()
-        if ".vtx[" not in name:
+        match = re.fullmatch(r"(.+)\.(vtx|cv)((?:\[\d+\]){1,2})", name)
+        if match is None:
+            if ".vtx[" in name or ".cv[" in name:
+                raise ValueError("Pick one mesh vertex or NURBS CV: " + name)
             return rt.position(rt.resolve(namespace, name))
-        mesh, suffix = name.rsplit(".vtx[", 1)
-        if not mesh or not suffix.endswith("]") or not suffix[:-1].isdigit():
-            raise ValueError("Pick one vertex, such as mesh.vtx[123].")
-        mesh_node = rt.resolve(namespace, mesh)
-        component = "{}.vtx[{}]".format(mesh_node, int(suffix[:-1]))
+        node, component_type, indices = match.groups()
+        if component_type == "vtx" and indices.count("[") != 1:
+            raise ValueError("Pick one polygon vertex: " + name)
+        qualified = namespace.strip(":") + ":" + rt.leaf(node)
+        candidates = cmds.ls(":" + qualified, long=True, objectsOnly=True) or []
+        allowed = ("transform", "mesh") if component_type == "vtx" else (
+            "transform", "nurbsCurve", "nurbsSurface")
+        candidates = [item for item in dict.fromkeys(candidates)
+                      if item.split("|")[-1].lstrip(":") == qualified
+                      and cmds.nodeType(item) in allowed]
+        if len(candidates) != 1:
+            raise ValueError("Missing or ambiguous measurement object: " + qualified)
+        component = "{}.{}{}".format(candidates[0], component_type, indices)
         matches = cmds.ls(component, long=True, flatten=True) or []
         if len(matches) != 1:
-            raise ValueError("Match Scale vertex missing: " + component)
+            raise ValueError("Match Scale component missing or ambiguous: " + component)
         return tuple(cmds.xform(
             matches[0], query=True, worldSpace=True, translation=True))
 

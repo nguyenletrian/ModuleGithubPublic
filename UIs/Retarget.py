@@ -1125,7 +1125,7 @@ def _pick_scale_reference(field):
     node = str(selected[0])
     if ".vtx[" in node or ".cv[" in node:
         match = re.fullmatch(
-            r"(.+)\\.(vtx|cv)((?:\\[\\d+\\]){1,2})", node)
+            r"(.+)\.(vtx|cv)((?:\[\d+\]){1,2})", node)
         if match is None or (match.group(2) == "vtx" and
                              match.group(3).count("[") != 1):
             raise ValueError(
