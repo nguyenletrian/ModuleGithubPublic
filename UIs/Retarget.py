@@ -2592,6 +2592,12 @@ class RetargetCard(QtWidgets.QFrame):
         for side in ("from", "to"):
             column = QtWidgets.QVBoxLayout()
             column.setSpacing(3)
+            if self.kind in ("MatchRotate", "MatchRotatePair"):
+                title = QtWidgets.QLabel("Source (From)" if side == "from" else "Affect (To)")
+                title.setStyleSheet("font-weight: bold;")
+                title.setToolTip("Read orientation from this object" if side == "from"
+                                 else "Apply rotation to this object")
+                column.addWidget(title)
             fields = [(side, side.title())]
             if vector:
                 fields.append((side + "_child", side.title() + " Child"))
