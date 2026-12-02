@@ -1019,7 +1019,7 @@ def buildScript(config):
     config = convertConfig(config)
     if not config["items"]:
         raise ValueError("Rig Auto Skirt Fnc: add at least one Pose Reader")
-    lines = ["import maya.cmds as cmds", "", "def main():"]
+    lines = ["import maya.cmds as cmds", "import extensions.utils.hierarchy as hierarchyUtils", "", "def main():"]
     def emit(line=""):
         lines.append("    " + line if line else "")
 
@@ -1199,22 +1199,24 @@ def createPoseReaderSystem(poseReader, poseReader_constraint_target, closest_poi
     # Target locator
     target_loc_group = cmds.createNode("transform", n=f"{poseReader}_Target_Loc_Group")
     target_loc = cmds.spaceLocator(n=f"{poseReader}_Target_Loc")[0]
-    target_loc_shape = cmds.listRelatives(target_loc, shapes=True, fullPath=False)[0]
-    cmds.parent(target_loc, target_loc_group)
-    cmds.parent(target_loc_group, "RigUtil")
+    target_loc_group = hierarchyUtils.reparent(target_loc_group, "RigUtil")
+    target_loc = hierarchyUtils.reparent(target_loc, target_loc_group)
+    target_loc_shape = hierarchyUtils.getShape(target_loc)
     cmds.parentConstraint(closest_point_ref_object, target_loc_group, mo=False)
     # Pose reader
     pose_reader = poseReader
-    pose_reader_shape = cmds.listRelatives(pose_reader, shapes=True, fullPath=False)[0]
+    pose_reader_shape = (cmds.listRelatives(pose_reader, shapes=True, fullPath=False) or [])[0]
     cmds.parentConstraint(poseReader_constraint_target, pose_reader, mo=True)
     cpos = cmds.createNode("closestPointOnSurface", n=f"{poseReader}_cpos")
     cmds.connectAttr(f"{target_loc_shape}.worldPosition[0]", f"{cpos}.inPosition")
     cmds.connectAttr(f"{pose_reader_shape}.worldSpace[0]", f"{cpos}.inputSurface")
     # Closest point follicle
     cp_follicleShape = cmds.createNode("follicle", name=f"{poseReader}_CP_follicleShape")
-    cp_follicleTransform = cmds.listRelatives(cp_follicleShape, parent=True, fullPath=False)[0]
-    cp_follicleTransform = cmds.rename(cp_follicleTransform, f"{poseReader}_CP_follicle")
-    cmds.parent(cp_follicleTransform, "RigUtil")
+    cp_follicleTransform = hierarchyUtils.getParent(cp_follicleShape)
+    cp_follicleTransform = hierarchyUtils.renameNode(cp_follicleTransform, f"{poseReader}_CP_follicle")
+    cp_follicleShape = hierarchyUtils.getShape(cp_follicleTransform)
+    cp_follicleTransform = hierarchyUtils.reparent(cp_follicleTransform, "RigUtil")
+    cp_follicleShape = hierarchyUtils.getShape(cp_follicleTransform)
     cmds.setAttr(f"{cp_follicleTransform}.inheritsTransform", 0)
     cmds.connectAttr(f"{pose_reader_shape}.local", f"{cp_follicleShape}.inputSurface")
     cmds.connectAttr(f"{pose_reader_shape}.worldMatrix[0]", f"{cp_follicleShape}.inputWorldMatrix")
@@ -1226,17 +1228,19 @@ def createPoseReaderSystem(poseReader, poseReader_constraint_target, closest_poi
 
 def createSkirtRigSystem(pose_reader, cp_follicleShape, cpos, skirt_joints, ref_parameterV, min_max_distance, raise_start_angle):
 
-    pose_reader_shape = cmds.listRelatives(pose_reader, shapes=True, fullPath=False)[0]
+    pose_reader_shape = (cmds.listRelatives(pose_reader, shapes=True, fullPath=False) or [])[0]
     raise_influence_nodes = []
     for i, skirt_joint in enumerate(skirt_joints):
         equator_follicles = []
         # Ref and equator follicles
         for follicle_type in ["ref", "equator"]:
             follicleShape = cmds.createNode("follicle", name=f"{pose_reader}_{skirt_joint}_{follicle_type}_follicleShape")
-            follicleTransform = cmds.listRelatives(follicleShape, parent=True, fullPath=False)[0]
-            follicleTransform = cmds.rename(follicleTransform, f"{pose_reader}_{skirt_joint}_{follicle_type}_follicle")
+            follicleTransform = hierarchyUtils.getParent(follicleShape)
+            follicleTransform = hierarchyUtils.renameNode(follicleTransform, f"{pose_reader}_{skirt_joint}_{follicle_type}_follicle")
+            follicleShape = hierarchyUtils.getShape(follicleTransform)
+            follicleTransform = hierarchyUtils.reparent(follicleTransform, "RigUtil")
+            follicleShape = hierarchyUtils.getShape(follicleTransform)
             equator_follicles.append(follicleTransform)
-            cmds.parent(follicleTransform, "RigUtil")
             cmds.setAttr(f"{follicleTransform}.inheritsTransform", 0)
             cmds.connectAttr(f"{pose_reader_shape}.local", f"{follicleShape}.inputSurface")
             cmds.connectAttr(f"{pose_reader_shape}.worldMatrix[0]", f"{follicleShape}.inputWorldMatrix")

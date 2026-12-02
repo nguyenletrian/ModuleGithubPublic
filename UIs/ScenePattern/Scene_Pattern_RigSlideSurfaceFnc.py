@@ -5,7 +5,6 @@ import re
 import inspect
 import json
 
-import pymel.core as pm
 from datetime import datetime
 from functools import partial
 
@@ -204,21 +203,15 @@ def buildScript(config):
     arguments = _slide_surface_arguments(config)
     main = inspect.getsource(_gragas_main).rstrip().replace("def _gragas_main():", "def main():", 1)
     main = main.replace('name = "Hair_Driver_Group"', "name = " + _literal(arguments["group_name"]), 1)
-    main = main.replace('pm.parent(hair_group, "RigUtil")', "pm.parent(hair_group, " + _literal(arguments["contain"]) + ")", 1)
+    main = main.replace('hierarchyUtils.reparent(hair_group, "RigUtil")', "hierarchyUtils.reparent(hair_group, " + _literal(arguments["contain"]) + ")", 1)
     setup = _mapping_source("dict_setup", arguments["dict_setup"])
-    surfaces = {key: value for key, value in arguments["surface_names"].items() if value != key + "_Surface"}
-    curves = {key: value for key, value in arguments["curve_names"].items() if value != key + "_curve"}
-    if surfaces:
-        setup += "\n" + _mapping_source("surface_names", surfaces)
-        main = main.replace('attachToSurface(f"{comp}_Surface",', 'attachToSurface(surface_names.get(comp, f"{comp}_Surface"),', 1)
-    if curves:
-        setup += "\n" + _mapping_source("curve_names", curves)
-        main = main.replace('target_curve = f"{root}_curve"', 'target_curve = curve_names.get(root, f"{root}_curve")', 1)
+    setup += "\n" + _mapping_source("surface_names", arguments["surface_names"])
+    setup += "\n" + _mapping_source("curve_names", arguments["curve_names"])
     start = main.index("    dict_setup = {")
-    end = main.index("}", start) + 1
-    main = main[:start] + setup + main[end:]
+    end = main.index("    for comp, root_joints in dict_setup.items():", start)
+    main = main[:start] + setup + "\n" + main[end:]
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in (createCpos, attachToSurface, followParent))
-    script = "import pymel.core as pm\nimport extensions.utils.rigs as rigUtils\n\n" + source + "\n\n" + main + '\n\nif __name__ == "__main__":\n    main()\n'
+    script = "import maya.cmds as cmds\nimport extensions.utils.hierarchy as hierarchyUtils\nimport extensions.utils.rigs as rigUtils\n\n" + source + "\n\n" + main + '\n\nif __name__ == "__main__":\n    main()\n'
     compile(script, "Python_Scene_Pattern_RigSlideSurfaceFnc.py", "exec")
     return script
 
@@ -285,39 +278,41 @@ def Form(data, *unused):
 
 def createCpos(surf, node, connect=False):
     # Closest point
-    cpos = pm.createNode('closestPointOnSurface', n='%s_cpos' %node)
-    pm.connectAttr('%s.worldSpace' %surf, '%s.inputSurface' %cpos, f=True)
-    pos = pm.xform(node, q=True, ws=True, t=True)
-    pm.setAttr('%s.inPosition' %cpos, pos[0], pos[1], pos[2])
+    cpos = cmds.createNode('closestPointOnSurface', n='%s_cpos' %node)
+    cmds.connectAttr('%s.worldSpace[0]' %surf, '%s.inputSurface' %cpos, f=True)
+    pos = cmds.xform(node, q=True, ws=True, t=True)
+    cmds.setAttr('%s.inPosition' %cpos, pos[0], pos[1], pos[2], type='double3')
     if connect:
-        dcm = pm.createNode('decomposeMatrix', n='{0}_dcm'.format(node))
-        pm.connectAttr('{0}.worldMatrix[0]'.format(node), '{0}.inputMatrix'.format(dcm), f=True)
-        pm.connectAttr('{0}.outputTranslate'.format(dcm), '{0}.inPosition'.format(cpos), f=True)
+        dcm = cmds.createNode('decomposeMatrix', n='{0}_dcm'.format(node))
+        cmds.connectAttr('{0}.worldMatrix[0]'.format(node), '{0}.inputMatrix'.format(dcm), f=True)
+        cmds.connectAttr('{0}.outputTranslate'.format(dcm), '{0}.inPosition'.format(cpos), f=True)
     return cpos
 
 def attachToSurface(meshOrSurface, node, parent, name=""):
-    if pm.nodeType(meshOrSurface) == 'transform':
-        meshOrSurface = pm.listRelatives(meshOrSurface, s=True, type='nurbsSurface')[0]
+    if cmds.nodeType(meshOrSurface) == 'transform':
+        meshOrSurface = (cmds.listRelatives(meshOrSurface, s=True, type='nurbsSurface', fullPath=True) or [])[0]
     cp = createCpos(meshOrSurface, node)
     # UV
-    paramU = pm.getAttr('%s.parameterU' %cp)
-    paramV = pm.getAttr('%s.parameterV' %cp)
-    pm.delete(cp)
+    paramU = cmds.getAttr('%s.parameterU' %cp)
+    paramV = cmds.getAttr('%s.parameterV' %cp)
+    cmds.delete(cp)
     if not name:
         name = node
     # Create follicle
-    follicleShape = pm.createNode('follicle', n=f"{name}_follicleShape")
-    follicleTransform = pm.listRelatives(follicleShape, p=True)[0]
-    follicleTransform = pm.rename(follicleTransform, f"{name}_follicle")
-    pm.hide(follicleShape)
+    follicleShape = cmds.createNode('follicle', n=f"{name}_follicleShape")
+    follicleTransform = hierarchyUtils.getParent(follicleShape)
+    follicleTransform = hierarchyUtils.renameNode(follicleTransform, f"{name}_follicle")
+    follicleShape = hierarchyUtils.getShape(follicleTransform)
+    cmds.hide(follicleShape)
     # Follicle connections
-    pm.connectAttr('%s.worldSpace[0]' %meshOrSurface, '%s.inputSurface' %follicleShape, f=True)
-    pm.connectAttr('%s.worldMatrix[0]' %meshOrSurface, '%s.inputWorldMatrix' %follicleShape, f=True)
-    pm.connectAttr('%s.outTranslate' %follicleShape, '%s.translate' %follicleTransform, f=True)
-    pm.connectAttr('%s.outRotate' %follicleShape, '%s.rotate' %follicleTransform, f=True)
-    pm.setAttr('%s.parameterU' %follicleShape, paramU)
-    pm.setAttr('%s.parameterV' %follicleShape, paramV)
-    pm.parent(follicleTransform, parent)
+    cmds.connectAttr('%s.worldSpace[0]' %meshOrSurface, '%s.inputSurface' %follicleShape, f=True)
+    cmds.connectAttr('%s.worldMatrix[0]' %meshOrSurface, '%s.inputWorldMatrix' %follicleShape, f=True)
+    cmds.connectAttr('%s.outTranslate' %follicleShape, '%s.translate' %follicleTransform, f=True)
+    cmds.connectAttr('%s.outRotate' %follicleShape, '%s.rotate' %follicleTransform, f=True)
+    cmds.setAttr('%s.parameterU' %follicleShape, paramU)
+    cmds.setAttr('%s.parameterV' %follicleShape, paramV)
+    follicleTransform = hierarchyUtils.reparent(follicleTransform, parent)
+    follicleShape = hierarchyUtils.getShape(follicleTransform)
     return [follicleTransform, follicleShape]
 
 def followParent(child_joint, parent_joint):
@@ -328,86 +323,83 @@ def followParent(child_joint, parent_joint):
     childPos = f"{childCtrl}_Pos"
     childTarget = f"{childCtrl}_Target"
     # Create utility node
-    child_local = pm.createNode('multMatrix', name=f"{child_joint}_local_multMatrix")
-    child_world = pm.createNode('multMatrix', name=f"{child_joint}_world_multMatrix")
-    child_local_from_Pos = pm.createNode('multMatrix', name=f"{child_joint}_local_from_POS_multMatrix")
-    child_decomp = pm.createNode('decomposeMatrix', name=f"{child_joint}_decomposeMatrix")
-    child_blend = pm.createNode('blendMatrix', name=f"{child_joint}_blendMatrix")
+    child_local = cmds.createNode('multMatrix', name=f"{child_joint}_local_multMatrix")
+    child_world = cmds.createNode('multMatrix', name=f"{child_joint}_world_multMatrix")
+    child_local_from_Pos = cmds.createNode('multMatrix', name=f"{child_joint}_local_from_POS_multMatrix")
+    child_decomp = cmds.createNode('decomposeMatrix', name=f"{child_joint}_decomposeMatrix")
+    child_blend = cmds.createNode('blendMatrix', name=f"{child_joint}_blendMatrix")
     # Make connections
-    pm.connectAttr(f"{childPos}.worldMatrix[0]", f"{child_local}.matrixIn[0]", force=True)
-    pm.connectAttr(f"{parentPos}.worldInverseMatrix[0]", f"{child_local}.matrixIn[1]", force=True)
-    pm.connectAttr(f"{child_local}.matrixSum", f"{child_world}.matrixIn[0]", force=True)
-    pm.connectAttr(f"{parentCtrl}.worldMatrix[0]", f"{child_world}.matrixIn[1]", force=True)
-    pm.connectAttr(f"{child_world}.matrixSum", f"{child_local_from_Pos}.matrixIn[0]", force=True)
-    pm.connectAttr(f"{childPos}.worldInverseMatrix[0]", f"{child_local_from_Pos}.matrixIn[1]", force=True)
-    pm.connectAttr(f"{child_local_from_Pos}.matrixSum", f"{child_blend}.inputMatrix", force=True)
-    pm.connectAttr(f"{child_blend}.outputMatrix", f"{child_decomp}.inputMatrix", force=True)
-    pm.connectAttr(f"{child_decomp}.outputTranslate", f"{childTarget}.translate", force=True)
-    pm.connectAttr(f"{child_decomp}.outputRotate", f"{childTarget}.rotate", force=True)
+    cmds.connectAttr(f"{childPos}.worldMatrix[0]", f"{child_local}.matrixIn[0]", force=True)
+    cmds.connectAttr(f"{parentPos}.worldInverseMatrix[0]", f"{child_local}.matrixIn[1]", force=True)
+    cmds.connectAttr(f"{child_local}.matrixSum", f"{child_world}.matrixIn[0]", force=True)
+    cmds.connectAttr(f"{parentCtrl}.worldMatrix[0]", f"{child_world}.matrixIn[1]", force=True)
+    cmds.connectAttr(f"{child_world}.matrixSum", f"{child_local_from_Pos}.matrixIn[0]", force=True)
+    cmds.connectAttr(f"{childPos}.worldInverseMatrix[0]", f"{child_local_from_Pos}.matrixIn[1]", force=True)
+    cmds.connectAttr(f"{child_local_from_Pos}.matrixSum", f"{child_blend}.inputMatrix", force=True)
+    cmds.connectAttr(f"{child_blend}.outputMatrix", f"{child_decomp}.inputMatrix", force=True)
+    cmds.connectAttr(f"{child_decomp}.outputTranslate", f"{childTarget}.translate", force=True)
+    cmds.connectAttr(f"{child_decomp}.outputRotate", f"{childTarget}.rotate", force=True)
 
 def _gragas_main():
     # Driver group
-    hair_group = pm.group(name = "Hair_Driver_Group", empty = 1)
-    pm.parent(hair_group, "RigUtil")
-    dict_setup = {
-                    "Mustache":["C_Mustache1", "L_Mustache1", "R_Mustache1"],
-                    "Hair":["L_Hair1", "C_Hair1", "R_Hair1"],
-                    "L_Hair":["L_HairA1","L_HairB1"],
-                    "R_Hair":["R_HairA1","R_HairB1"]}
+    hair_group = cmds.group(name = "Hair_Driver_Group", empty = 1)
+    hair_group = hierarchyUtils.reparent(hair_group, "RigUtil")
+    dict_setup = {"Hair": ["HairE1"]}
+    surface_names = {"Hair": "HairSurface"}
+    curve_names = {"HairE1": "HairE1_CRV"}
     for comp, root_joints in dict_setup.items():
         for root in root_joints:
             # Joint chain
             all_joints = [root]
-            children = pm.listRelatives(root, type="joint", allDescendents=True) or []
+            children = cmds.listRelatives(root, type="joint", allDescendents=True) or []
             if children:
                 children.reverse()
                 for child in children:
                     all_joints.append(child)
-            grp_zero = pm.createNode("transform", name=f"Grp_{root}_spIK_scaleConnect")
-            pm.matchTransform(grp_zero, root)
-            grp_zero.setParent(hair_group)
-            rigUtils.connectUniformScaleTag(grp_zero.name())
+            grp_zero = cmds.createNode("transform", name=f"Grp_{root}_spIK_scaleConnect")
+            cmds.matchTransform(grp_zero, root)
+            grp_zero = hierarchyUtils.reparent(grp_zero, hair_group)
+            rigUtils.connectUniformScaleTag(grp_zero)
             # Driver and spline joints
             driver_joints = []
             spIK_joints = []
             follicle_shapes = []
             for joint in all_joints:
-                follicleTransform, follicleShape = attachToSurface(f"{comp}_Surface", joint, hair_group, name=joint)
+                follicleTransform, follicleShape = attachToSurface(surface_names.get(comp, f"{comp}_Surface"), joint, hair_group, name=joint)
                 follicle_shapes.append(follicleShape)
-                driver_joint = pm.duplicate(joint, parentOnly=True, n=f"{joint}_driver")[0]
-                spIK_joint = pm.duplicate(joint, parentOnly=True, n=f"{joint}_spIK")[0]
-                driver_joints.append(driver_joint)
-                spIK_joints.append(spIK_joint)
-                pm.parent(driver_joint, follicleTransform)
-                pm.parent(spIK_joint, grp_zero)
+                driver_joint = cmds.duplicate(joint, parentOnly=True, n=f"{joint}_driver")[0]
+                spIK_joint = cmds.duplicate(joint, parentOnly=True, n=f"{joint}_spIK")[0]
+                driver_joints.append(hierarchyUtils.reparent(driver_joint, follicleTransform))
+                spIK_joints.append(hierarchyUtils.reparent(spIK_joint, grp_zero))
             # Spline chain
             number_of_joints = len(spIK_joints)
-            for i in range(number_of_joints-1, 0, -1):
-                pm.parent(spIK_joints[i], spIK_joints[i-1])
+            for i in range(1, number_of_joints):
+                spIK_joints[i] = hierarchyUtils.reparent(spIK_joints[i], spIK_joints[i-1])
             # Spline IK
             start_joint = spIK_joints[0]
             end_joint = spIK_joints[-1]
-            target_curve = f"{root}_curve"
-            ik_result = pm.ikHandle(name=f"{root}_ikh", startJoint=start_joint, endEffector=end_joint, sol="ikSplineSolver", curve=target_curve, createCurve=False, parentCurve=False)
+            target_curve = curve_names.get(root, f"{root}_curve")
+            ik_result = cmds.ikHandle(name=f"{root}_ikh", startJoint=start_joint, endEffector=end_joint, sol="ikSplineSolver", curve=target_curve, createCurve=False, parentCurve=False)
             ik_handle = ik_result[0]
             effector = ik_result[1]
-            effector = pm.rename(effector, f"{root}_effector")
-            pm.parent(ik_handle, target_curve, hair_group)
+            effector = hierarchyUtils.renameNode(effector, f"{root}_effector")
+            target_curve = hierarchyUtils.reparent(target_curve, hair_group)
+            ik_handle = hierarchyUtils.reparent(ik_handle, hair_group)
             # Advanced twist
             start_driver = driver_joints[0]
             end_driver = driver_joints[-1]
-            pm.setAttr(f"{ik_handle}.dTwistControlEnable", 1)
-            pm.setAttr(f"{ik_handle}.dWorldUpType", 4)
-            pm.setAttr(f"{ik_handle}.dForwardAxis", 0)
-            pm.setAttr(f"{ik_handle}.dWorldUpAxis", 3)
-            pm.setAttr(f"{ik_handle}.dWorldUpVectorY", 0)
-            pm.setAttr(f"{ik_handle}.dWorldUpVectorEndY", 0)
-            pm.setAttr(f"{ik_handle}.dWorldUpVectorZ", 1)
-            pm.setAttr(f"{ik_handle}.dWorldUpVectorEndZ", 1)
-            pm.connectAttr(f"{start_driver}.worldMatrix[0]", f"{ik_handle}.dWorldUpMatrix", force=True)
-            pm.connectAttr(f"{end_driver}.worldMatrix[0]", f"{ik_handle}.dWorldUpMatrixEnd", force=True)
+            cmds.setAttr(f"{ik_handle}.dTwistControlEnable", 1)
+            cmds.setAttr(f"{ik_handle}.dWorldUpType", 4)
+            cmds.setAttr(f"{ik_handle}.dForwardAxis", 0)
+            cmds.setAttr(f"{ik_handle}.dWorldUpAxis", 3)
+            cmds.setAttr(f"{ik_handle}.dWorldUpVectorY", 0)
+            cmds.setAttr(f"{ik_handle}.dWorldUpVectorEndY", 0)
+            cmds.setAttr(f"{ik_handle}.dWorldUpVectorZ", 1)
+            cmds.setAttr(f"{ik_handle}.dWorldUpVectorEndZ", 1)
+            cmds.connectAttr(f"{start_driver}.worldMatrix[0]", f"{ik_handle}.dWorldUpMatrix", force=True)
+            cmds.connectAttr(f"{end_driver}.worldMatrix[0]", f"{ik_handle}.dWorldUpMatrixEnd", force=True)
             # Bind curve
-            pm.skinCluster(driver_joints, target_curve, toSelectedBones=True)
+            cmds.skinCluster(driver_joints, target_curve, toSelectedBones=True)
             # FK follow
             for i in range(number_of_joints-1, 0, -1):
                 child_joint = all_joints[i]
@@ -415,26 +407,26 @@ def _gragas_main():
                 followParent(child_joint, parent_joint)
         for root in root_joints:
             all_joints = [root]
-            children = pm.listRelatives(root, type="joint", allDescendents=True) or []
+            children = cmds.listRelatives(root, type="joint", allDescendents=True) or []
             if children:
                 children.reverse()
                 for child in children:
                     all_joints.append(child)
             # Shared bias
             root_fk_control = f"{root}_FK"
-            if not pm.attributeQuery("bias", node=root_fk_control, exists=True):
-                pm.addAttr(root_fk_control, longName="bias", min=0, max=1, dv=1, k=True)
-            reverse_node = pm.createNode("reverse", name=f"{root}_bias_rev")
-            pm.connectAttr(f"{root_fk_control}.bias", reverse_node.inputX, f=True)
+            if not cmds.attributeQuery("bias", node=root_fk_control, exists=True):
+                cmds.addAttr(root_fk_control, longName="bias", min=0, max=1, dv=1, k=True)
+            reverse_node = cmds.createNode("reverse", name=f"{root}_bias_rev")
+            cmds.connectAttr(f"{root_fk_control}.bias", f"{reverse_node}.inputX", f=True)
             for joint in all_joints:
                 spIK_joint = f"{joint}_spIK"
                 fk_control_pos = f"{joint}_FK_Pos"
-                parent_fk_control_pos = pm.listRelatives(fk_control_pos, parent=True)[0]
-                parent_driver = pm.createNode("transform", name=f"Grp_{joint}_bias_rev_driver")
-                pm.matchTransform(parent_driver, joint)
-                parent_driver.setParent(parent_fk_control_pos)
-                pc = pm.parentConstraint(spIK_joint, parent_driver, fk_control_pos, name=f"{fk_control_pos}_parentConstraint", maintainOffset=True)
-                pm.connectAttr(f"{root_fk_control}.bias", f"{pc}.{joint}_spIKW0", f=True)
-                pm.connectAttr(reverse_node.outputX, f"{pc}.{parent_driver}W1", f=True)
+                parent_fk_control_pos = (cmds.listRelatives(fk_control_pos, parent=True, fullPath=True) or [])[0]
+                parent_driver = cmds.createNode("transform", name=f"Grp_{joint}_bias_rev_driver")
+                cmds.matchTransform(parent_driver, joint)
+                parent_driver = hierarchyUtils.reparent(parent_driver, parent_fk_control_pos)
+                pc = cmds.parentConstraint(spIK_joint, parent_driver, fk_control_pos, name=f"{fk_control_pos}_parentConstraint", maintainOffset=True)[0]
+                cmds.connectAttr(f"{root_fk_control}.bias", f"{pc}.{joint}_spIKW0", f=True)
+                cmds.connectAttr(f"{reverse_node}.outputX", f"{pc}.{hierarchyUtils.toShort(parent_driver)}W1", f=True)
                 if joint != root:
-                    pm.connectAttr(reverse_node.outputX, f"{joint}_blendMatrix.target[0].weight", f=True)
+                    cmds.connectAttr(f"{reverse_node}.outputX", f"{joint}_blendMatrix.target[0].weight", f=True)

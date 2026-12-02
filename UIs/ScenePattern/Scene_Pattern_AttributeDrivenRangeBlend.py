@@ -240,7 +240,7 @@ def createBlend(driverObject, driverAttr, driverMin, driverMax, driverDefault, d
     for constraint, restParent in drivens:
         kind = cmds.nodeType(constraint)
         command = commands[kind]
-        driven = cmds.listConnections(constraint + ".constraintParentInverseMatrix", source=True, destination=False)[0]
+        driven = (cmds.listConnections(constraint + ".constraintParentInverseMatrix", source=True, destination=False) or [])[0]
         original = command(constraint, query=True, weightAliasList=True)[0]
         originalTarget = command(constraint, query=True, targetList=True)[0]
         matrix = cmds.xform(driven, query=True, worldSpace=True, matrix=True)
