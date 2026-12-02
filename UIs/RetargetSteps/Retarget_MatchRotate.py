@@ -1,4 +1,4 @@
-"""One-time world orientation match using automatic signed local-axis mapping."""
+"""Match world position, orientation and mapped world scale per pair."""
 import itertools
 import math
 import re
@@ -7,17 +7,24 @@ import maya.cmds as cmds
 import maya.api.OpenMaya as om
 import NLTA_RetargetV2 as rt
 
-LABEL = "Match Rotate"
+LABEL = "Match Transform"
 _AXES = "XYZ"
 _ANGLE_TOLERANCE = 0.01
 _MAX_PASSES = 6
+_POSITION_TOLERANCE = 1e-5
+_SCALE_TOLERANCE = 1e-5
+_SCALE_EPSILON = 1e-10
 
 
 def PairData(pair):
     return {"from_role": pair.get("from_role") or "REF",
             "from": str(pair.get("from") or ""),
             "to_role": pair.get("to_role") or "Rig",
-            "to": str(pair.get("to") or "")}
+            "to": str(pair.get("to") or ""),
+            # Old Match Rotate JSON contains no channel flags: R only.
+            "position": bool(pair.get("position", False)),
+            "rotate": bool(pair.get("rotate", True)),
+            "scale": bool(pair.get("scale", False))}
 
 
 def DefaultSetting():
@@ -26,7 +33,7 @@ def DefaultSetting():
 
 def Fields():
     return [("Mirror", "mirror", "bool"),
-            ("Rotation Pairs", "pairs", "match_rotate_pairs")]
+            ("Transform Pairs", "pairs", "match_rotate_pairs")]
 
 
 def _namespace(role, context):
@@ -67,42 +74,44 @@ def _mirror_name(name):
 
 
 def _resolve_pairs(settings, context):
-    """Resolve explicit pairs and, when enabled, their opposite-side pairs."""
+    """Resolve enabled channels and mirror the same flags to opposite pairs."""
     pairs = settings.get("pairs") or []
     if not isinstance(pairs, list) or not pairs:
-        raise ValueError("Match Rotate: add at least one From / To pair.")
+        raise ValueError("Match Transform: add at least one Source / Affect pair.")
     result = []
     inputs = []
     for index, raw in enumerate(pairs, start=1):
         if not isinstance(raw, dict):
-            raise ValueError("Invalid Match Rotate pair: " + str(index))
+            raise ValueError("Invalid Match Transform pair: " + str(index))
         pair = PairData(raw)
+        flags = {key: pair[key] for key in ("position", "rotate", "scale")}
+        if not any(flags.values()):
+            continue
         source = pair["from"].strip()
         target = pair["to"].strip()
         if not source or not target:
-            raise ValueError("Match Rotate Pair {}: select From and To.".format(index))
+            raise ValueError("Match Transform Pair {}: select Source and Affect.".format(index))
         from_ns = _namespace(pair["from_role"], context)
         to_ns = _namespace(pair["to_role"], context)
-        resolved = (rt.resolve(from_ns, source), rt.resolve(to_ns, target))
+        resolved = (rt.resolve(from_ns, source), rt.resolve(to_ns, target), flags)
         result.append(resolved)
         inputs.append((from_ns, to_ns, resolved))
 
     if settings.get("mirror", True):
-        explicit_targets = {target for _, target in result}
-        for from_ns, to_ns, (source, target) in inputs:
+        explicit_targets = {target for _, target, _ in result}
+        for from_ns, to_ns, (source, target, flags) in inputs:
             source_name, target_name = rt.leaf(source), rt.leaf(target)
             opposite_target = _mirror_name(target_name)
             if opposite_target == target_name:
                 continue
             mirror_target = rt.resolve(to_ns, opposite_target)
-            # An explicitly configured opposite side takes precedence.
             if mirror_target in explicit_targets:
                 continue
             opposite_source = _mirror_name(source_name)
             if opposite_source == source_name:
-                raise ValueError("Mirror needs a recognizable From-side name: " +
+                raise ValueError("Mirror needs a recognizable Source-side name: " +
                                  source_name)
-            result.append((rt.resolve(from_ns, opposite_source), mirror_target))
+            result.append((rt.resolve(from_ns, opposite_source), mirror_target, dict(flags)))
     return result
 
 
@@ -148,66 +157,144 @@ def _orientation_error(actual, desired):
     return math.degrees(2.0 * math.acos(min(1.0, max(0.0, dot))))
 
 
-def _apply_orientations(pending):
-    """Resolve DAG and constraint-driven dependencies with fixed world goals.
+def _world_position(node):
+    return tuple(cmds.xform(node, query=True, worldSpace=True, translation=True))
 
-    A control in another DAG branch (e.g. Hand FK) can drive the Finger Root
-    after its descendants were posed. Recheck every goal after the full pass;
-    never recalculate the signed axis mapping from an intermediate pose.
+
+def _world_scale(node):
+    """World axis lengths, including parent scale; direction sign is not scale."""
+    matrix = cmds.xform(node, query=True, worldSpace=True, matrix=True)
+    return tuple(math.sqrt(sum(matrix[i * 4 + j] ** 2 for j in range(3)))
+                 for i in range(3))
+
+
+def _scale_error(actual, desired):
+    return max(abs(a - b) / max(1.0, abs(b)) for a, b in zip(actual, desired))
+
+
+def _errors(goal):
+    target = goal["target"]
+    return {
+        "position": math.dist(_world_position(target), goal["position"])
+                    if goal["position"] is not None else 0.0,
+        "rotate": _orientation_error(rt._rotation(target), goal["rotation"])
+                  if goal["rotation"] is not None else 0.0,
+        "scale": _scale_error(_world_scale(target), goal["scale"])
+                 if goal["scale"] is not None else 0.0,
+    }
+
+
+def _matched(errors):
+    return (errors["position"] <= _POSITION_TOLERANCE
+            and errors["rotate"] <= _ANGLE_TOLERANCE
+            and errors["scale"] <= _SCALE_TOLERANCE)
+
+
+def _apply_scale(target, desired):
+    """Adjust each target local scale by its mapped world-axis length ratio.
+
+    The signed axis permutation determines correspondence, not a reflection.
+    Retain the target's existing scale signs and avoid modifying its shear.
     """
-    # The saved Pair list is the user's execution order, including for
-    # controls whose dependencies do not follow DAG ancestry.
-    ordered = list(pending)
+    actual = _world_scale(target)
+    changes = []
+    for i, axis in enumerate(_AXES):
+        plug = target + ".scale" + axis
+        local = float(cmds.getAttr(plug))
+        if abs(actual[i] - desired[i]) <= _SCALE_TOLERANCE * max(1.0, desired[i]):
+            continue
+        if actual[i] <= _SCALE_EPSILON or abs(local) <= _SCALE_EPSILON:
+            raise ValueError("Match Transform: cannot map a zero-length scale axis: " + plug)
+        changes.append((plug, local * desired[i] / actual[i]))
+    for plug, value in changes:
+        cmds.setAttr(plug, value)
+
+
+def _apply_goals(pending):
+    """Fixed goals, saved pair order and correction passes across dependencies."""
     for pass_index in range(_MAX_PASSES):
-        for source, target, desired, mapping in ordered:
-            if _orientation_error(rt._rotation(target), desired) <= _ANGLE_TOLERANCE:
-                continue
-            values = rt._euler_angles(desired, cmds.getAttr(target + ".rotateOrder"))
-            cmds.xform(target, worldSpace=True, rotation=values)
-        if all(_orientation_error(rt._rotation(target), desired) <= _ANGLE_TOLERANCE
-               for _, target, desired, _ in ordered):
+        for goal in pending:
+            target = goal["target"]
+            errors = _errors(goal)
+            if goal["rotation"] is not None and errors["rotate"] > _ANGLE_TOLERANCE:
+                values = rt._euler_angles(goal["rotation"],
+                                          cmds.getAttr(target + ".rotateOrder"))
+                cmds.xform(target, worldSpace=True, rotation=values)
+            if goal["scale"] is not None:
+                if _scale_error(_world_scale(target), goal["scale"]) > _SCALE_TOLERANCE:
+                    _apply_scale(target, goal["scale"])
+            # Rotate/scale pivots can change position; set position last.
+            if goal["position"] is not None:
+                if math.dist(_world_position(target), goal["position"]) > _POSITION_TOLERANCE:
+                    cmds.xform(target, worldSpace=True, translation=goal["position"])
+        if all(_matched(_errors(goal)) for goal in pending):
             return pass_index + 1
     return _MAX_PASSES
 
 
 def Run(settings, context):
-    pairs = _resolve_pairs(settings, context)
     pending = []
     used = set()
-    for source, target in pairs:
+    for source, target, flags in _resolve_pairs(settings, context):
         if source == target or target in used:
-            raise ValueError("Invalid or repeated To: " + target)
+            raise ValueError("Invalid or repeated Affect: " + target)
         used.add(target)
-        for axis in _AXES:
-            if not cmds.getAttr(target + ".rotate" + axis, settable=True):
-                raise ValueError("Rotate channel is locked/connected: " + target + ".rotate" + axis)
-        order, signs, basis = _axis_mapping(_world_axes(source), _world_axes(target))
-        mapping = {_AXES[i]: ("+" if signs[i] > 0 else "-") + _AXES[order[i]]
-                   for i in range(3)}
-        pending.append((source, target, _quaternion(basis), mapping))
+        # Only the selected P/R/S channels must be writable.
+        for key, channel in (("position", "translate"), ("rotate", "rotate"), ("scale", "scale")):
+            if flags[key]:
+                for axis in _AXES:
+                    plug = target + "." + channel + axis
+                    if not cmds.getAttr(plug, settable=True):
+                        raise ValueError("Match Transform channel is locked/connected: " + plug)
+        order, signs, basis = (None, None, None)
+        mapping = {}
+        if flags["rotate"] or flags["scale"]:
+            order, signs, basis = _axis_mapping(_world_axes(source), _world_axes(target))
+            mapping = {_AXES[i]: ("+" if signs[i] > 0 else "-") + _AXES[order[i]]
+                       for i in range(3)}
+        scale = None
+        if flags["scale"]:
+            source_scale = _world_scale(source)
+            target_scale = _world_scale(target)
+            if min(source_scale + target_scale) <= _SCALE_EPSILON:
+                raise ValueError("Match Transform: zero-length world scale axis in {} or {}".format(source, target))
+            scale = tuple(source_scale[order[i]] for i in range(3))
+        pending.append({
+            "source": source, "target": target, "flags": flags, "axes": mapping,
+            "position": _world_position(source) if flags["position"] else None,
+            "rotation": _quaternion(basis) if flags["rotate"] else None,
+            "scale": scale,
+        })
 
-    # Keep the precomputed desired orientations fixed across correction passes.
-    passes = _apply_orientations(pending)
-
+    if not pending:
+        return {"matched": 0, "unmatched": 0, "passes": 0}
+    passes = _apply_goals(pending)
     results = []
-    for source, target, desired, mapping in pending:
-        error = _orientation_error(rt._rotation(target), desired)
-        matched = error <= _ANGLE_TOLERANCE
+    for goal in pending:
+        source, target = goal["source"], goal["target"]
+        mapping = goal["axes"]
+        errors = _errors(goal)
+        matched = _matched(errors)
         if not matched:
-            cmds.warning("Match Rotate: {} orientation error {:.3f} deg".format(
-                rt.leaf(target), error))
-        print("[Match Rotate] {} -> {} | {} | angle {:.4f} deg".format(
+            cmds.warning("Match Transform: {} P error {:.6g}, R error {:.4f} deg, S error {:.6g}".format(
+                rt.leaf(target), errors["position"], errors["rotate"], errors["scale"]))
+        print("[Match Transform] {} -> {} | {} | P {:.6g} | R {:.4f} deg | S {:.6g}".format(
             rt.leaf(source), rt.leaf(target),
-            ", ".join("{}:{}".format(axis, mapping[axis]) for axis in _AXES),
-            error))
+            ", ".join("{}:{}".format(axis, mapping[axis]) for axis in _AXES) if mapping else "position only",
+            errors["position"], errors["rotate"], errors["scale"]))
         results.append({"from": source, "to": target, "axes": mapping,
-                        "error_degrees": error, "matched": matched})
+                        "channels": goal["flags"], "error_degrees": errors["rotate"],
+                        "position_error": errors["position"], "scale_error": errors["scale"],
+                        "matched": matched})
 
     if context.get("pairs") and context.get("bind"):
         context["bind"] = rt.capture_bind(context["pairs"], context["source_namespace"],
                                           context["target_namespace"])
-    context["rotate_matches"] = results
+    context["rotate_matches"] = results  # Preserve legacy context consumers.
+    context["transform_matches"] = results
     matched = sum(item["matched"] for item in results)
     return {"matched": matched, "unmatched": len(results) - matched,
             "mapping": "automatic axes", "passes": passes,
-            "max_error_degrees": max(item["error_degrees"] for item in results)}
+            "max_error_degrees": max(item["error_degrees"] for item in results),
+            "max_position_error": max(item["position_error"] for item in results),
+            "max_scale_error": max(item["scale_error"] for item in results)}

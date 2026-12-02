@@ -471,7 +471,9 @@ def _validate_entries(records):
         if kind == "MatchRotatePair" and label in ("Match Rotate Pair", "MatchRotatePair"):
             label = "Match Rotate Vector"
         if kind == "MatchRotate":
-            label = "Match Rotate"
+            label = "Match Transform"
+        if kind == "MatchTransform":
+            label = "Match Transform (Matrix)"
         if kind == "Clean":
             label = "Clean Scene"
         cleaned.append({
@@ -635,7 +637,9 @@ def _read_manifest():
         if item["kind"] == "MatchRotatePair" and label in ("Match Rotate Pair", "MatchRotatePair"):
             label = "Match Rotate Vector"
         if item["kind"] == "MatchRotate":
-            label = "Match Rotate"
+            label = "Match Transform"
+        if item["kind"] == "MatchTransform":
+            label = "Match Transform (Matrix)"
         if item["kind"] == "Clean":
             label = "Clean Scene"
         result.append({
@@ -2557,6 +2561,7 @@ class RetargetCard(QtWidgets.QFrame):
 
     def _add_rotate_pair_row(self, data=None):
         vector = self.kind == "MatchRotatePair"
+        mapped_transform = self.kind == "MatchRotate"
         constraint = self.kind in ("Constraint", "Connect")
         data = _module(self.kind).PairData(
             data if isinstance(data, dict) else {})
@@ -2593,11 +2598,11 @@ class RetargetCard(QtWidgets.QFrame):
         for side in ("from", "to"):
             column = QtWidgets.QVBoxLayout()
             column.setSpacing(3)
-            if self.kind in ("MatchRotate", "MatchRotatePair"):
+            if self.kind in ("MatchRotate", "MatchRotatePair", "MatchTransform"):
                 title = QtWidgets.QLabel("Source (From)" if side == "from" else "Affect (To)")
                 title.setStyleSheet("font-weight: bold;")
-                title.setToolTip("Read orientation from this object" if side == "from"
-                                 else "Apply rotation to this object")
+                title.setToolTip("Read transform from this object" if side == "from"
+                                 else "Apply selected transform channels to this object")
                 column.addWidget(title)
             fields = [(side, side.title())]
             if vector:
@@ -2633,7 +2638,24 @@ class RetargetCard(QtWidgets.QFrame):
                 row[key + "_role"] = role
                 row[key] = field
             columns.addLayout(column, 1)
-        if self.kind == "Constraint":
+        if mapped_transform:
+            content.addLayout(columns)
+            options = QtWidgets.QHBoxLayout()
+            options.setSpacing(6)
+            for channel, short, tooltip in (
+                    ("position", "P", "Match world position"),
+                    ("rotate", "R", "Match world rotation with automatic axis mapping"),
+                    ("scale", "S", "Match world scale magnitudes using mapped axes")):
+                check = QtWidgets.QCheckBox(short)
+                check.setChecked(data[channel])
+                check.setToolTip(tooltip)
+                check.toggled.connect(_queue_save)
+                options.addWidget(check)
+                row[channel] = check
+            options.addStretch(1)
+            options.addWidget(delete)
+            content.addLayout(options)
+        elif self.kind == "Constraint":
             content.addLayout(columns)
             options = QtWidgets.QHBoxLayout()
             options.setSpacing(6)
@@ -2973,9 +2995,11 @@ class RetargetCard(QtWidgets.QFrame):
                     for row in widget]
             elif kind == "match_rotate_pairs":
                 value = [
-                    {key: (row[key].currentText() if key.endswith("_role")
-                           else row[key].text().strip())
-                     for key in ("from_role", "from", "to_role", "to")}
+                    dict({key: (row[key].currentText() if key.endswith("_role")
+                                else row[key].text().strip())
+                          for key in ("from_role", "from", "to_role", "to")},
+                         **{key: row[key].isChecked()
+                            for key in ("position", "rotate", "scale") if key in row})
                     for row in widget]
             elif kind == "rotate_pairs":
                 value = [

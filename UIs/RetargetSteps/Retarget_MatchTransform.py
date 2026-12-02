@@ -2,7 +2,7 @@
 import maya.cmds as cmds
 import NLTA_RetargetV2 as rt
 
-LABEL = "Match Transform"
+LABEL = "Match Transform (Matrix)"
 
 
 def PairData(pair):
