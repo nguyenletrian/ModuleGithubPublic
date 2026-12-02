@@ -1419,6 +1419,33 @@ def _ImportSkinWeights(folder, transformName, transform, skinName, influences, e
             cmds.setAttr(plug, saved[plug])
 
 
+def _UnlockSkinImportTransforms(transform, saved):
+    # Unlock compound attributes first; a locked parent can prevent Maya
+    # from freezing its individual XYZ channels even after unlocking them.
+    plugs = [transform + "." + channel for channel in ("translate", "rotate", "scale")]
+    plugs += [transform + "." + channel + axis
+              for channel in ("translate", "rotate", "scale") for axis in "XYZ"]
+    # Capture the original lock states before changing anything.
+    saved.update((plug, bool(cmds.getAttr(plug, lock=True))) for plug in plugs)
+    for plug in plugs:
+        if cmds.getAttr(plug, lock=True):
+            cmds.setAttr(plug, lock=False)
+
+
+def _RestoreSkinImportTransforms(saved):
+    # Restore children before their compound parents so parent locks do not
+    # prevent individual channels from returning to their original state.
+    failed = []
+    for plug, locked in reversed(list(saved.items())):
+        try:
+            if bool(cmds.getAttr(plug, lock=True)) != locked:
+                cmds.setAttr(plug, lock=locked)
+        except RuntimeError as error:
+            failed.append("{}: {}".format(plug, error))
+    if failed:
+        cmds.warning("Could not restore skin import transform locks: " + "; ".join(failed))
+
+
 def ImportAllSkinUrl(folder, keepHistory, *arr, geometry=None):
     if not os.path.isdir(folder):
         cmds.warning("Skin data folder not found: " + folder)
@@ -1494,51 +1521,54 @@ def ImportAllSkinUrl(folder, keepHistory, *arr, geometry=None):
     cmds.currentTime(0)
     imported = 0
     for transform, transformName, validJoints, existing, isSurface, extraInfluences in planned:
-        # Keep Surface construction history and existing skin connections intact.
-        if not keepHistory and not isSurface:
-            cmds.delete(transform, constructionHistory=True)
-            for attr in ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"):
-                cmds.setAttr(transform + "." + attr, lock=False)
-            cmds.makeIdentity(transform, apply=True, translate=True, rotate=True, scale=True, normal=False)
-            cmds.xform(transform, zeroTransformPivots=True)
-        shapes = [shape for shape in cmds.listRelatives(transform, shapes=True, noIntermediate=True, fullPath=True) or []
-                  if cmds.nodeType(shape) in ("mesh", "nurbsSurface")]
-        connections = []
-        visibility = {shape: cmds.getAttr(shape + ".visibility") for shape in shapes}
-        for shape in shapes:
-            plug = shape + ".visibility"
-            source = cmds.connectionInfo(plug, sourceFromDestination=True)
-            if source:
-                connections.append((source, plug))
+        transformLocks = {}
         try:
-            for source, plug in connections:
-                cmds.disconnectAttr(source, plug)
+            # Keep Surface construction history and existing skin connections intact.
+            if not keepHistory and not isSurface:
+                _UnlockSkinImportTransforms(transform, transformLocks)
+                cmds.delete(transform, constructionHistory=True)
+                cmds.makeIdentity(transform, apply=True, translate=True, rotate=True, scale=True, normal=False)
+                cmds.xform(transform, zeroTransformPivots=True)
+            shapes = [shape for shape in cmds.listRelatives(transform, shapes=True, noIntermediate=True, fullPath=True) or []
+                      if cmds.nodeType(shape) in ("mesh", "nurbsSurface")]
+            connections = []
+            visibility = {shape: cmds.getAttr(shape + ".visibility") for shape in shapes}
             for shape in shapes:
-                try:
-                    cmds.setAttr(shape + ".visibility", 1)
-                except RuntimeError:
-                    pass
-            if keepHistory or (isSurface and existing):
-                skinName = existing
-            else:
-                skinName = cmds.skinCluster(validJoints + [transform], toSelectedBones=True,
-                                            bindMethod=0, skinMethod=0, normalizeWeights=1,
-                                            maximumInfluences=1, obeyMaxInfluences=False)[0]
-            _ImportSkinWeights(folder, transformName, transform, skinName,
-                               validJoints + extraInfluences, extraInfluences)
-            if transformName in jsonData:
-                desired = jsonData[transformName]["skinName"]
-                if desired != skinName and not cmds.objExists(desired):
-                    cmds.rename(skinName, desired)
-            imported += 1
+                plug = shape + ".visibility"
+                source = cmds.connectionInfo(plug, sourceFromDestination=True)
+                if source:
+                    connections.append((source, plug))
+            try:
+                for source, plug in connections:
+                    cmds.disconnectAttr(source, plug)
+                for shape in shapes:
+                    try:
+                        cmds.setAttr(shape + ".visibility", 1)
+                    except RuntimeError:
+                        pass
+                if keepHistory or (isSurface and existing):
+                    skinName = existing
+                else:
+                    skinName = cmds.skinCluster(validJoints + [transform], toSelectedBones=True,
+                                                bindMethod=0, skinMethod=0, normalizeWeights=1,
+                                                maximumInfluences=1, obeyMaxInfluences=False)[0]
+                _ImportSkinWeights(folder, transformName, transform, skinName,
+                                   validJoints + extraInfluences, extraInfluences)
+                if transformName in jsonData:
+                    desired = jsonData[transformName]["skinName"]
+                    if desired != skinName and not cmds.objExists(desired):
+                        cmds.rename(skinName, desired)
+                imported += 1
+            finally:
+                for shape, value in visibility.items():
+                    try:
+                        cmds.setAttr(shape + ".visibility", value)
+                    except RuntimeError:
+                        pass
+                for source, plug in connections:
+                    cmds.connectAttr(source, plug, force=True)
         finally:
-            for shape, value in visibility.items():
-                try:
-                    cmds.setAttr(shape + ".visibility", value)
-                except RuntimeError:
-                    pass
-            for source, plug in connections:
-                cmds.connectAttr(source, plug, force=True)
+            _RestoreSkinImportTransforms(transformLocks)
     if skipped:
         cmds.warning("Imported {} skin(s); skipped {} geometry item(s).".format(imported, skipped))
     elif imported:
