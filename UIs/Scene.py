@@ -534,6 +534,12 @@ def ExportScenePatternBatch(dataFolder, level, *args):
         used_names.add(function_name)
         stages.append(function_name)
 
+        # The batch main already imports cmds. Keep the standalone Slide
+        # Surface export self-contained, but match the combined reference.
+        if module_name == "Scene_Pattern_RigSlideSurfaceFnc":
+            prefix = "import maya.cmds as cmds\n"
+            if script.startswith(prefix):
+                script = script[len(prefix):]
         script = _label_export_data(_batch_pattern_entrypoint(script), function_name)
         parts.append("    def {}():\n".format(function_name))
         parts.append(_indent_pattern_source(script.lstrip("\ufeff").rstrip("\n") + "\n",
