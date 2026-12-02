@@ -1115,8 +1115,26 @@ def _pick_copy_source_attribute(attribute, source, role):
     _pick_channel_attribute(attribute, source)
 
 
-def _pick_scale_reference(field):
-    """Pick one transform/joint or one polygon vertex for Match Scale."""
+def _validate_scale_pick(node, role, group_id=""):
+    """Keep the picked endpoint in its explicitly selected asset namespace."""
+    general = _effective_general(
+        _group_general(_root_general_from_form(), _live_group(group_id)),
+        _STATE.get("context", {}).get("animation_path")
+        if _STATE.get("context", {}).get("animation_group_id") == group_id else None)
+    roles = {"Rig": "new_namespace", "Anim": "old_animations_namespace",
+             "REF": "reference_pose_namespace"}
+    namespace = node.split("|")[-1].lstrip(":").rpartition(":")[0]
+    expected = str(general.get(roles[role.currentText()]) or "").strip(":")
+    if namespace != expected:
+        candidates = [name for name, key in roles.items()
+                      if namespace and namespace == general.get(key)]
+        hint = " Choose {} in the Namespace field.".format(candidates[0]) if len(candidates) == 1 else ""
+        raise ValueError("Selected {} belongs to namespace {!r}, not {} ({!r}).{}".format(
+            node, namespace, role.currentText(), expected, hint))
+
+
+def _pick_scale_reference(field, role, group_id=""):
+    """Pick a point only from the selected measurement namespace."""
     selected = cmds.ls(selection=True, long=True, flatten=True) or []
     if len(selected) != 1:
         raise ValueError(
@@ -1130,15 +1148,17 @@ def _pick_scale_reference(field):
                              match.group(3).count("[") != 1):
             raise ValueError(
                 "Pick one polygon vertex (mesh.vtx[index]) or NURBS CV.")
+        _validate_scale_pick(match.group(1), role, group_id)
         field.setText("{}.{}{}".format(
             rt.leaf(match.group(1)), match.group(2), match.group(3)))
         return
     if cmds.nodeType(node) not in ("transform", "joint"):
         raise ValueError("Pick a transform/joint or a mesh vertex.")
+    _validate_scale_pick(node, role, group_id)
     field.setText(rt.leaf(node))
 
 
-def _pick_scale_vertex(field, role):
+def _pick_scale_vertex(field, role, group_id=""):
     """Pick one mesh vertex in the selected measurement namespace."""
     selected = cmds.ls(selection=True, long=True, flatten=True) or []
     if len(selected) != 1:
@@ -1147,13 +1167,7 @@ def _pick_scale_vertex(field, role):
     if not match:
         raise ValueError("Select exactly one mesh vertex.")
     mesh, index = match.groups()
-    namespace = mesh.split("|")[-1].rpartition(":")[0]
-    key = {"Rig": "new_namespace", "Anim": "old_animations_namespace",
-           "REF": "reference_pose_namespace"}[role.currentText()]
-    expected = str(_effective_general(_general_from_form(),
-        _STATE.get("context", {}).get("animation_path")).get(key) or "").strip(":")
-    if not expected or namespace != expected:
-        raise ValueError("Pick a vertex in namespace: " + expected)
+    _validate_scale_pick(mesh, role, group_id)
     field.setText("{}.vtx[{}]".format(rt.leaf(mesh), index))
 
 
@@ -2189,9 +2203,12 @@ class RetargetCard(QtWidgets.QFrame):
                     if way == "pick" and self.kind == "PoleVector"
                     else _pick_transform(target) if way == "pick"
                     else _pick_scale_vertex(target, self.widgets[
-                        "source_role" if field_key in ("vertex1", "vertex2") else "target_role"][1])
+                        "source_role" if field_key in ("vertex1", "vertex2") else "target_role"][1],
+                        _get_step(self.identifier).get("group_id", ""))
                     if way == "pick_vertex"
-                    else _pick_scale_reference(target) if way == "pick_ref"
+                    else _pick_scale_reference(target, self.widgets[
+                        "source_role" if field_key in ("old_low", "old_high") else "target_role"][1],
+                        _get_step(self.identifier).get("group_id", "")) if way == "pick_ref"
                     else _pick_offset_element(target) if way == "pick_element"
                     else _pick_channel_attribute(
                         target, self.widgets["object"][1])
@@ -3797,13 +3814,14 @@ def _scene_template(original, needed):
     """
     if not needed:
         return "", None
-    if (original and os.path.isfile(original)
-            and not cmds.file(query=True, modified=True)):
-        return original, None
+    # The original file may have been authored by a newer Maya version.
+    # Always capture the scene actually in memory in this Maya version, even
+    # if it is marked unmodified. Never reopen the foreign-version file as
+    # the batch rollback or clip base.
     temporary = tempfile.TemporaryDirectory(prefix="nlta_retarget_")
-    template = os.path.join(temporary.name, "current_scene.ma")
+    template = os.path.join(temporary.name, "current_scene.mb")
     try:
-        cmds.file(template, exportAll=True, type="mayaAscii", force=True,
+        cmds.file(template, exportAll=True, type="mayaBinary", force=True,
                   preserveReferences=True)
     except Exception:
         temporary.cleanup()

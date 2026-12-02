@@ -50,9 +50,10 @@ def _namespace(role, context):
     if role == "Rig":
         namespace = context.get("target_namespace") or refs.get("new_rig")
     elif role == "Anim":
+        if context.get("batch") and not context.get("animation_loaded"):
+            raise ValueError("Scale: Anim is not loaded yet. Move this module inside an animation Group, or choose REF/Rig for a setup-stage measurement.")
         namespace = (context.get("source_namespace_animation")
-                     or refs.get("old_animations")
-                     or context.get("source_namespace"))
+                     or refs.get("old_animations"))
     elif role == "REF":
         if context.get("reference_pose_loaded") is False:
             raise ValueError("Reference Pose has not been imported.")
@@ -80,7 +81,11 @@ def Run(settings, context):
         if match is None:
             if ".vtx[" in name or ".cv[" in name:
                 raise ValueError("Pick one mesh vertex or NURBS CV: " + name)
-            return rt.position(rt.resolve(namespace, name))
+            try:
+                return rt.position(rt.resolve(namespace, name))
+            except ValueError as exc:
+                raise ValueError("Scale measurement {!r} not found uniquely in namespace {!r}. Check the Scale Ref/Object Namespace and pick the point again. {}".format(
+                    name, namespace, exc)) from exc
         node, component_type, indices = match.groups()
         if component_type == "vtx" and indices.count("[") != 1:
             raise ValueError("Pick one polygon vertex: " + name)

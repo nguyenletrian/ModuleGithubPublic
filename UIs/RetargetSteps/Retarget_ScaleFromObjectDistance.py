@@ -31,9 +31,10 @@ def _namespace(role, context):
     if role == "Rig":
         namespace = context.get("target_namespace") or refs.get("new_rig")
     elif role == "Anim":
+        if context.get("batch") and not context.get("animation_loaded"):
+            raise ValueError("Scale: Anim is not loaded yet. Move this module inside an animation Group, or choose REF/Rig for a setup-stage measurement.")
         namespace = (context.get("source_namespace_animation")
-                     or refs.get("old_animations")
-                     or context.get("source_namespace"))
+                     or refs.get("old_animations"))
     elif role == "REF":
         if context.get("reference_pose_loaded") is False:
             raise ValueError("Reference Pose has not been imported.")
