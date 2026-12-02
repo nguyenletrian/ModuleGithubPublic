@@ -677,29 +677,79 @@ def bindSkin(*arr):
 
     
 def copyJointBind(*arr):
-    currentSelection = cmds.ls(selection=True)
-    sourceMesh = cmds.ls(selection=True)[0]
-    targetMesh = cmds.ls(selection=True)[1:]
+    currentSelection = cmds.ls(selection=True) or []
+    if len(currentSelection) < 2:
+        cmds.warning("Copy Skin: select source mesh first, then target mesh(es).")
+        return
+    sourceMesh = currentSelection[0]
+    targetMesh = currentSelection[1:]
     skinCluster = pm.mel.eval('findRelatedSkinCluster '+sourceMesh)
+    if not skinCluster:
+        cmds.warning("Copy Skin: source mesh has no skinCluster.")
+        return
     bindJoint = cmds.skinCluster(skinCluster,query=True,inf=True)
-    for mesh in targetMesh:
-        cmds.select(clear=True)
-        cmds.select(mesh)
-        pm.mel.eval('DeleteHistory;')
-        for attr in ["tx","ty","tz","rx","ry","rz","sx","sy","sz"]:
-            cmds.setAttr(mesh+"."+attr,lock=False)
-        pm.mel.eval('makeIdentity -apply true -t 1 -r 1 -s 1 -n 0 -pn 1;')
-        pm.mel.eval('ResetTransformations;')
-        cmds.select(bindJoint,add=True)
-        bindSkin()
-        cmds.select(clear=True)
-        cmds.select(sourceMesh)
-        cmds.select(mesh,add=True)
-        currentSkinCluster = pm.mel.eval('findRelatedSkinCluster '+mesh)
+    influenceLocks = {}
+    try:
+        # Hold Weights is shared by all skins using the same influence.
+        for joint in bindJoint:
+            plug = joint + ".liw"
+            if cmds.objExists(plug):
+                influenceLocks[plug] = (bool(cmds.getAttr(plug, lock=True)),
+                                        cmds.getAttr(plug))
+        for plug, (locked, value) in influenceLocks.items():
+            if locked:
+                cmds.setAttr(plug, lock=False)
+            if value:
+                cmds.setAttr(plug, 0)
+        for mesh in targetMesh:
+            transformLocks = {}
+            try:
+                # Unlock compounds before XYZ channels and before Delete History.
+                plugs = [mesh + "." + attr for attr in ("translate", "rotate", "scale")]
+                plugs += [mesh + "." + attr + axis
+                          for attr in ("translate", "rotate", "scale") for axis in "XYZ"]
+                transformLocks.update((plug, bool(cmds.getAttr(plug, lock=True))) for plug in plugs)
+                for plug in plugs:
+                    if cmds.getAttr(plug, lock=True):
+                        cmds.setAttr(plug, lock=False)
+                cmds.select(clear=True)
+                cmds.select(mesh)
+                pm.mel.eval('DeleteHistory;')
+                pm.mel.eval('makeIdentity -apply true -t 1 -r 1 -s 1 -n 0 -pn 1;')
+                pm.mel.eval('ResetTransformations;')
+                cmds.select(bindJoint,add=True)
+                bindSkin()
+                cmds.select(clear=True)
+                cmds.select(sourceMesh)
+                cmds.select(mesh,add=True)
+                currentSkinCluster = pm.mel.eval('findRelatedSkinCluster '+mesh)
 
-        pm.mel.eval('copySkinWeights -ss '+skinCluster+' -ds '+currentSkinCluster+' -noMirror -surfaceAssociation closestPoint -influenceAssociation closestJoint -influenceAssociation oneToOne -normalize;')
-
+                pm.mel.eval('copySkinWeights -ss '+skinCluster+' -ds '+currentSkinCluster+' -noMirror -surfaceAssociation closestPoint -influenceAssociation closestJoint -influenceAssociation oneToOne -normalize;')
+            finally:
+                # Restore children before compound parents, even if copy fails.
+                for plug, locked in reversed(list(transformLocks.items())):
+                    try:
+                        if bool(cmds.getAttr(plug, lock=True)) != locked:
+                            cmds.setAttr(plug, lock=locked)
+                    except RuntimeError as error:
+                        cmds.warning("Copy Skin: cannot restore " + plug + ": " + str(error))
+    finally:
+        for plug, (locked, value) in reversed(list(influenceLocks.items())):
+            try:
+                if cmds.getAttr(plug) != value:
+                    if cmds.getAttr(plug, lock=True):
+                        cmds.setAttr(plug, lock=False)
+                    cmds.setAttr(plug, value)
+            except RuntimeError as error:
+                cmds.warning("Copy Skin: cannot restore Hold Weights " + plug + ": " + str(error))
+            finally:
+                try:
+                    if bool(cmds.getAttr(plug, lock=True)) != locked:
+                        cmds.setAttr(plug, lock=locked)
+                except RuntimeError as error:
+                    cmds.warning("Copy Skin: cannot restore attribute lock " + plug + ": " + str(error))
         cmds.select(currentSelection)
+
 
 def fixInitial(*arr):
     cmds.lockNode('initialShadingGroup', l=0, lockUnpublished=0)
