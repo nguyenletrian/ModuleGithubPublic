@@ -685,10 +685,46 @@ def OpenSourceResult(item, column):
         cmds.warning("Cannot open source: {}".format(error))
 
 
+def SourcePathFromText(text):
+    """Read a direct source path or Maya's Launching diagnostic as plain text."""
+    value = str(text or "").strip()
+    if value.startswith("//"):
+        value = value[2:].strip()
+    if value.lower().startswith("launching:"):
+        value = value[len("launching:"):].strip()
+    value = value.strip('"').strip("'").strip()
+    # A source path is data, never a MEL command or a Python string literal.
+    if not value.lower().endswith((".py", ".pyw", ".mel", ".ui")):
+        return ""
+    value = os.path.expanduser(os.path.expandvars(value))
+    if not os.path.isabs(value):
+        return ""
+    return os.path.normpath(value)
+
+
+def OpenModuleSource(*args):
+    """Open the resolved file without importing or executing it."""
+    moduleFile = UI["moduleFile"].text().strip()
+    path = SourcePathFromText(moduleFile) or moduleFile
+    if not os.path.isfile(path):
+        cmds.warning("Source file not found: {}".format(path))
+        return
+    try:
+        NLTA_General.OpenSublime(path)
+    except Exception as error:
+        cmds.warning("Cannot open source: {}".format(error))
+
+
 def UpdateModuleFile(*args):
     import sys
     import importlib.machinery
     moduleName = UI["module"].text().strip()
+    directPath = SourcePathFromText(moduleName)
+    if directPath:
+        UI["moduleFile"].setText(directPath)
+        if os.path.isfile(directPath):
+            UI["rootPath"].setText(GetRootPath(directPath) or os.path.dirname(directPath))
+        return
     if moduleName.startswith(("from ", "import ")):
         return  # Import statements are resolved by Locate Import
     UI["moduleFile"].clear()
@@ -1618,6 +1654,7 @@ def CreateUI(data):
         #field.setReadOnly(key not in {"showText", "rootPath"})
         UI[key] = field
         form.addRow(label, field)
+    UI["module"].setPlaceholderText("Module, absolute source path, or Launching: ...")
     UI["module"].textChanged.connect(UpdateModuleFile)
     rightLayout.addLayout(form)
 
@@ -1628,7 +1665,7 @@ def CreateUI(data):
         ("Find Source", "findSource", FindSource),
         ("Locate Import", "locateImport", LocateImport),
         ("Open Module Folder", "openModuleFolder", OpenModuleFolder),
-        ("Open Source", "openSource", None),
+        ("Open Source", "openSource", OpenModuleSource),
         ("Read", "read", ReadUIData),
         ("Click", "click", None),
         ("Fill", "fill", None),
