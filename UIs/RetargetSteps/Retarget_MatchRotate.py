@@ -27,8 +27,35 @@ def PairData(pair):
             "scale": bool(pair.get("scale", False))}
 
 
+ROLES = ("Rig", "Anim", "REF")
+MIXED_ROLE = "Mixed (legacy)"
+
+
+def NormalizeSettings(settings):
+    """Promote common legacy pair roles; preserve genuinely mixed old profiles."""
+    data = dict(settings or {})
+    raw_pairs = data.get("pairs", [PairData({})])
+    pairs = [PairData(pair) for pair in raw_pairs]
+    normalized = {"mirror": bool(data.get("mirror", True)), "pairs": pairs}
+    for key, fallback in (("from_role", "REF"), ("to_role", "Rig")):
+        shared = data.get(key)
+        if shared not in ROLES and shared != MIXED_ROLE:
+            roles = list(dict.fromkeys(pair[key] for pair in pairs))
+            shared = roles[0] if len(roles) == 1 else (MIXED_ROLE if roles else fallback)
+        if shared == MIXED_ROLE:
+            roles = list(dict.fromkeys(pair[key] for pair in pairs))
+            if len(roles) <= 1:
+                shared = roles[0] if roles else fallback
+        normalized[key] = shared
+        if shared != MIXED_ROLE:
+            for pair in pairs:
+                pair.pop(key, None)
+    return normalized
+
+
 def DefaultSetting():
-    return {"mirror": True, "pairs": [PairData({})]}
+    return NormalizeSettings({"from_role": "REF", "to_role": "Rig",
+                              "mirror": True, "pairs": [PairData({})]})
 
 
 def Fields():
@@ -75,6 +102,7 @@ def _mirror_name(name):
 
 def _resolve_pairs(settings, context):
     """Resolve enabled channels and mirror the same flags to opposite pairs."""
+    settings = NormalizeSettings(settings)
     pairs = settings.get("pairs") or []
     if not isinstance(pairs, list) or not pairs:
         raise ValueError("Match Transform: add at least one Source / Affect pair.")
@@ -91,8 +119,10 @@ def _resolve_pairs(settings, context):
         target = pair["to"].strip()
         if not source or not target:
             raise ValueError("Match Transform Pair {}: select Source and Affect.".format(index))
-        from_ns = _namespace(pair["from_role"], context)
-        to_ns = _namespace(pair["to_role"], context)
+        from_role = settings["from_role"]
+        to_role = settings["to_role"]
+        from_ns = _namespace(pair["from_role"] if from_role == MIXED_ROLE else from_role, context)
+        to_ns = _namespace(pair["to_role"] if to_role == MIXED_ROLE else to_role, context)
         resolved = (rt.resolve(from_ns, source), rt.resolve(to_ns, target), flags)
         result.append(resolved)
         inputs.append((from_ns, to_ns, resolved))

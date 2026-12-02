@@ -447,6 +447,8 @@ def _validate_entries(records):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "Constraint":
             defaults = _module(kind).NormalizeSettings(defaults)
+        if kind == "MatchRotate":
+            defaults = _module(kind).NormalizeSettings(settings)
         if kind == "SetValue" and "items" not in settings:
             defaults["items"] = ([{
                 "source": settings.get("source", "Rig"),
@@ -2466,8 +2468,35 @@ class RetargetCard(QtWidgets.QFrame):
         _queue_save()
 
     def _make_rotate_pairs(self, parent, pairs):
-        """Editable manual pairs for either rotation matching module."""
+        """Editable pairs; mapped Match Transform owns shared asset roles."""
         self.rotate_pair_rows = []
+        if self.kind == "MatchRotate":
+            module = _module(self.kind)
+            data = module.NormalizeSettings(_get_step(self.identifier)["data"])
+            pairs = data["pairs"]
+            self.match_roles = {}
+            namespace_row = QtWidgets.QHBoxLayout()
+            namespace_row.setSpacing(6)
+            for key, title in (("from_role", "Source Namespace"),
+                               ("to_role", "Affect Namespace")):
+                column = QtWidgets.QVBoxLayout()
+                column.setSpacing(3)
+                label = QtWidgets.QLabel(title)
+                label.setStyleSheet("font-weight: bold;")
+                column.addWidget(label)
+                role = QtWidgets.QComboBox()
+                role.addItems(list(module.ROLES))
+                if data[key] == module.MIXED_ROLE:
+                    role.addItem(module.MIXED_ROLE)
+                    role.setToolTip("Legacy pairs use different namespaces. Choose Rig, Anim or REF to use a shared namespace for this column.")
+                role.setCurrentText(data[key])
+                role.currentIndexChanged.connect(lambda index, k=key:
+                                                 self._match_role_changed(k))
+                self.match_roles[key] = role
+                self.widgets[key] = ("choice", role)
+                column.addWidget(role)
+                namespace_row.addLayout(column, 1)
+            parent.addLayout(namespace_row)
         self.rotate_pair_layout = QtWidgets.QVBoxLayout()
         self.rotate_pair_layout.setSpacing(5)
         for item in pairs if isinstance(pairs, list) else []:
@@ -2490,6 +2519,34 @@ class RetargetCard(QtWidgets.QFrame):
             parent.addLayout(buttons)
         else:
             parent.addWidget(add)
+
+    def _match_role_changed(self, key):
+        mixed = self.match_roles[key].currentText() == "Mixed (legacy)"
+        for row in self.rotate_pair_rows:
+            row[key].setVisible(mixed)
+        _queue_save()
+
+    def _pick_mapped_transform_object(self, field, key, pair_role):
+        role = self.match_roles[key]
+        if role.currentText() == "Mixed (legacy)":
+            role = pair_role
+        # A Pick must not change the shared namespace for every other pair.
+        owner = _get_step(self.identifier).get("group_id", "")
+        general = _group_general(_root_general_from_form(), _live_group(owner))
+        clip = (_STATE.get("context", {}).get("animation_path")
+                if _STATE.get("context", {}).get("animation_group_id") == owner else None)
+        general = _effective_general(general, clip)
+        role_key = {"Rig": "new_namespace", "Anim": "old_animations_namespace",
+                    "REF": "reference_pose_namespace"}[role.currentText()]
+        namespace = str(general.get(role_key) or "").strip(":")
+        selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
+        if len(selected) != 1 or cmds.nodeType(selected[0]) not in ("transform", "joint"):
+            raise ValueError("Select exactly one Maya transform or joint.")
+        node = selected[0].split("|")[-1]
+        if node.rpartition(":")[0].lstrip(":") != namespace:
+            raise ValueError("Pick an object in {} namespace ({}) for {}.".format(
+                role.currentText(), namespace, "Source" if key == "from_role" else "Affect"))
+        field.setText(rt.leaf(node))
 
     def _constraint_match_by_name(self):
         settings = self.settings()["data"]
@@ -2598,7 +2655,7 @@ class RetargetCard(QtWidgets.QFrame):
         for side in ("from", "to"):
             column = QtWidgets.QVBoxLayout()
             column.setSpacing(3)
-            if self.kind in ("MatchRotate", "MatchRotatePair", "MatchTransform"):
+            if self.kind in ("MatchRotatePair", "MatchTransform"):
                 title = QtWidgets.QLabel("Source (From)" if side == "from" else "Affect (To)")
                 title.setStyleSheet("font-weight: bold;")
                 title.setToolTip("Read transform from this object" if side == "from"
@@ -2625,6 +2682,9 @@ class RetargetCard(QtWidgets.QFrame):
                 if constraint:
                     pick.clicked.connect(lambda checked=False, f=field, r=role, k=key, item=row:
                                          _safe(lambda: self._constraint_pick(item, k, f, r)))
+                elif mapped_transform:
+                    pick.clicked.connect(lambda checked=False, f=field, r=role, k=key + "_role":
+                                         _safe(lambda: self._pick_mapped_transform_object(f, k, r)))
                 else:
                     pick.clicked.connect(lambda checked=False, f=field, r=role:
                                          _safe(lambda: _pick_pair_object(f, r)))
@@ -2632,6 +2692,8 @@ class RetargetCard(QtWidgets.QFrame):
                 line.setSpacing(3)
                 if not constraint:
                     line.addWidget(role)
+                    if mapped_transform:
+                        role.setVisible(self.match_roles[key + "_role"].currentText() == "Mixed (legacy)")
                 line.addWidget(field, 1)
                 line.addWidget(pick)
                 column.addLayout(line)
@@ -3080,8 +3142,7 @@ class RetargetCard(QtWidgets.QFrame):
         elif self.kind == "MatchTransform":
             values = {"pairs": values.get("pairs", [])}
         elif self.kind == "MatchRotate":
-            values = {"pairs": values.get("pairs", []),
-                      "mirror": bool(values.get("mirror", True))}
+            values = _module(self.kind).NormalizeSettings(values)
         return {"name": name, "order": self.order.value(),
                 "enabled": self.enabled.isChecked() if self.enabled is not None else False,
                 "group_id": record.get("group_id", ""),
