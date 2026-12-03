@@ -1134,6 +1134,10 @@ def UpdateGeneratorFromSelection(*args):
     for key in fields:
         UI[key].clear()
     UI["genValue"].clear()
+    UI["genOptional"].setChecked(False)
+    UI["genConfirm"].setChecked(False)
+    UI["genConfirmWindow"].clear()
+    UI["genConfirmButton"].clear()
     tab, title = SelectedTab()
     if UI.get("click") is not None:
         UI["click"].setEnabled(tab is not None and bool(title))
@@ -1145,6 +1149,7 @@ def UpdateGeneratorFromSelection(*args):
         UI["genTargetName"].setText(UniqueTargetName(tab))
         UI["genMode"].setCurrentText("Get Action")
         UI["genAction"].setCurrentText("Click")
+        UpdateGeneratorMode()
         return
     # Other model items and graphics snapshots are not QWidget targets.
     if item.data(0, QtCore.Qt.UserRole + 1):
@@ -1437,6 +1442,18 @@ def GenerateUICode(*args):
     ]
     if targetName:
         params.append("    target_name={!r},".format(targetName))
+    if UI["genOptional"].isChecked() and not (method == "interact" and action == "Double Click"):
+        params.append("    optional=True,")
+    if method == "interact" and action == "Click" and UI["genConfirm"].isVisible() and UI["genConfirm"].isChecked():
+        confirm_window = UI["genConfirmWindow"].text().strip()
+        confirm_button = UI["genConfirmButton"].text().strip()
+        if not confirm_window or not confirm_button:
+            cmds.warning("Get Code: enter Confirm Window and Confirm Button.")
+            return
+        params.extend([
+            "    confirm_window={!r},".format(confirm_window),
+            "    confirm_button={!r},".format(confirm_button),
+        ])
 
     # Double Click uses Qt's native mouse-double-click event, because older
     # ResearchUIHelper.interact() versions do not implement this action.
@@ -1492,6 +1509,15 @@ def UpdateGeneratorMode(*args):
     UI["genValueLabel"].setText("File Path" if action == "Browse File" else "Value")
     UI["genValue"].setPlaceholderText(
         "Absolute path to an existing file" if action == "Browse File" else "Value to apply")
+    allow_optional = not (is_action and action == "Double Click")
+    UI["genOptional"].setEnabled(allow_optional)
+    allow_confirm = is_action and action == "Click" and UI["genTargetType"].text() in (
+        "QAbstractButton", "QCheckBox", "QRadioButton")
+    UI["genConfirm"].setVisible(allow_confirm)
+    show_confirm = allow_confirm and UI["genConfirm"].isChecked()
+    for key in ("genConfirmWindowLabel", "genConfirmWindow",
+                "genConfirmButtonLabel", "genConfirmButton"):
+        UI[key].setVisible(show_confirm)
 
 def CopyGeneratedCode(*args):
     QtWidgets.QApplication.clipboard().setText(UI["generatedCode"].toPlainText())
@@ -1931,7 +1957,22 @@ def CreateUI(data):
     UI["genValue"].setMaximumHeight(52)
     UI["genValue"].setPlaceholderText("Value to apply")
     generator.addRow(UI["genValueLabel"], UI["genValue"])
+    UI["genOptional"] = QtWidgets.QCheckBox("Optional (skip missing)")
+    UI["genOptional"].setToolTip("Skip only missing windows/widgets. Ambiguous locators still fail.")
+    generator.addRow(UI["genOptional"])
+    UI["genConfirm"] = QtWidgets.QCheckBox("Confirm Dialog (if shown)")
+    UI["genConfirm"].setToolTip("Click only the explicitly named new confirmation dialog.")
+    generator.addRow(UI["genConfirm"])
+    for label, key, placeholder in (
+            ("Confirm Window", "genConfirmWindow", "Existing Mapping"),
+            ("Confirm Button", "genConfirmButton", "Confirm")):
+        UI[key + "Label"] = QtWidgets.QLabel(label)
+        UI[key] = QtWidgets.QLineEdit()
+        UI[key].setPlaceholderText(placeholder)
+        generator.addRow(UI[key + "Label"], UI[key])
     UI["genAction"].currentIndexChanged.connect(UpdateGeneratorMode)
+    UI["genConfirm"].toggled.connect(UpdateGeneratorMode)
+    UI["genTargetType"].textChanged.connect(UpdateGeneratorMode)
     UpdateGeneratorMode()
     codeLayout.addLayout(generator)
     UI["getCode"] = QtWidgets.QPushButton("Get Code")
