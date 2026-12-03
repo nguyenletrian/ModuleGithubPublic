@@ -90,7 +90,21 @@ def select_tab(widget, title):
     return widget.tabText(index) or widget.tabToolTip(index)
 
 
-def locate(window_title, target_type, target_show="", previous_type="", previous_show=""):
+def matches_show(widget, desired):
+    """Legacy display lookup accepts either actual text or placeholder."""
+    if not desired:
+        return True
+    if isinstance(widget, QtWidgets.QLineEdit):
+        if widget.echoMode() == QtWidgets.QLineEdit.Password:
+            return widget.placeholderText() == desired
+        return desired in (widget.text(), widget.placeholderText())
+    return widget_show(widget) == desired
+
+
+def locate(window_title, target_type, target_show="", previous_type="", previous_show="",
+           target_name=""):
+    """An explicit objectName takes precedence over mutable text and anchors."""
+
     app = QtWidgets.QApplication.instance()
     if app is None: raise RuntimeError("Qt application is not running")
     windows = [w for w in app.topLevelWidgets()
@@ -101,24 +115,38 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
     candidates = []
     for widget in widgets:
         try:
-            if target_type in ("QTabBar", "QTabWidget"):
+            is_tab = target_type in ("QTabBar", "QTabWidget")
+            if is_tab:
                 if not isinstance(widget, getattr(QtWidgets, target_type)):
                     continue
-                if target_show and not tab_indices(widget, target_show):
+            elif widget_kind(widget) != target_type:
+                continue
+            if target_name:
+                if widget.objectName() != target_name:
+                    continue
+                # A tab label identifies a page, not mutable widget text.
+                if is_tab and target_show and not tab_indices(widget, target_show):
                     continue
             else:
-                if widget_kind(widget) != target_type: continue
-                if target_show and widget_show(widget) != target_show: continue
-            if previous_type or previous_show:
-                if not any((not previous_type or widget_kind(prev) == previous_type) and
-                           (not previous_show or widget_show(prev) == previous_show)
-                           for prev in preceding(widget)):
+                if is_tab:
+                    if target_show and not tab_indices(widget, target_show):
+                        continue
+                elif not matches_show(widget, target_show):
                     continue
+                if previous_type or previous_show:
+                    if not any((not previous_type or widget_kind(prev) == previous_type) and
+                               matches_show(prev, previous_show)
+                               for prev in preceding(widget)):
+                        continue
             candidates.append(widget)
         except (RuntimeError, TypeError):
             continue
     if len(candidates) != 1:
-        raise RuntimeError("UI locator found {} candidates; expected exactly one".format(len(candidates)))
+        raise RuntimeError(
+            "UI locator found {} candidates; expected exactly one | window={!r}, "
+            "type={!r}, objectName={!r}, show={!r}, previous_type={!r}, previous_show={!r}"
+            .format(len(candidates), window_title, target_type, target_name,
+                    target_show, previous_type, previous_show))
     return candidates[0]
 
 
@@ -304,14 +332,15 @@ def browse_file(widget, value, timeout_ms=5000):
 
 
 def interact(window_title, target_type, target_show="", previous_type="", previous_show="",
-             action="Read", value=None):
+             action="Read", value=None, target_name=""):
     """Find exactly one widget and perform an action.
 
     Supported: Read, Click, Fill (legacy), Check, Uncheck, Select, Set Value, Browse File.
     Check/Uncheck are idempotent; Click toggles checkboxes.
     Qt widgets must be accessed from Maya's main UI thread.
     """
-    widget = locate(window_title, target_type, target_show, previous_type, previous_show)
+    widget = locate(window_title, target_type, target_show, previous_type, previous_show,
+                    target_name=target_name)
     action = str(action).strip().casefold().replace("_", " ")
 
     if isinstance(widget, (QtWidgets.QTabBar, QtWidgets.QTabWidget)):
