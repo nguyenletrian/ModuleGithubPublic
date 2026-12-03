@@ -2,9 +2,9 @@
 No Maya dependency. No automatic action on import.
 """
 try:
-    from PySide6 import QtWidgets
+    from PySide6 import QtWidgets, QtCore
 except ImportError:
-    from PySide2 import QtWidgets
+    from PySide2 import QtWidgets, QtCore
 
 
 def widget_kind(widget):
@@ -119,6 +119,48 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
     return candidates[0]
 
 
+def select_combo(widget, value):
+    """Choose an option and notify callbacks connected to user activation."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        index = value
+    else:
+        index = widget.findText(str(value))
+    if not 0 <= index < widget.count():
+        raise ValueError("ComboBox option not found: {!r}".format(value))
+    if not widget.isEnabled() or widget.signalsBlocked():
+        raise RuntimeError("ComboBox is disabled or its signals are blocked")
+    model_index = widget.model().index(index, widget.modelColumn(), widget.rootModelIndex())
+    if not model_index.isValid():
+        raise RuntimeError("ComboBox option is not valid: {!r}".format(value))
+    # Qt5 and Qt6 expose the flags with different enum layouts.
+    flags = widget.model().flags(model_index)
+    enabled_flag = QtCore.Qt.ItemIsEnabled
+    if not flags & enabled_flag:
+        raise RuntimeError("ComboBox option is disabled: {!r}".format(value))
+
+    expected_text = widget.itemText(index)
+    # This emits currentIndexChanged/currentTextChanged naturally on a change.
+    widget.setCurrentIndex(index)
+    if widget.currentIndex() != index or widget.currentText() != expected_text:
+        raise RuntimeError("ComboBox selection changed during update: {!r}".format(value))
+
+    # Unlike a user click, setCurrentIndex never emits activated. Emit each
+    # supported activation signature once, even for the already-selected item.
+    widget.activated[int].emit(index)
+    try:
+        legacy_text_signal = widget.activated[str]
+    except (IndexError, KeyError, TypeError, AttributeError):
+        legacy_text_signal = None
+    if legacy_text_signal is not None:
+        legacy_text_signal.emit(expected_text)
+    text_signal = getattr(widget, "textActivated", None)
+    if text_signal is not None:
+        text_signal.emit(expected_text)
+    if widget.currentIndex() != index or widget.currentText() != expected_text:
+        raise RuntimeError("ComboBox selection changed during activation: {!r}".format(value))
+    return widget.currentText()
+
+
 def interact(window_title, target_type, target_show="", previous_type="", previous_show="",
              action="Read", value=None):
     """Find exactly one widget and perform an action.
@@ -172,14 +214,7 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
 
     if action == "select":
         if isinstance(widget, QtWidgets.QComboBox):
-            if isinstance(value, int) and not isinstance(value, bool):
-                index = value
-            else:
-                index = widget.findText(str(value))
-            if not 0 <= index < widget.count():
-                raise ValueError("ComboBox option not found: {!r}".format(value))
-            widget.setCurrentIndex(index)
-            return widget.currentText()
+            return select_combo(widget, value)
         if isinstance(widget, QtWidgets.QRadioButton):
             if not widget.isChecked():
                 widget.click()
@@ -204,10 +239,7 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
         elif isinstance(widget, (QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
             widget.setPlainText(str(value))
         elif isinstance(widget, QtWidgets.QComboBox):
-            index = widget.findText(str(value))
-            if index < 0:
-                raise ValueError("ComboBox option not found: {!r}".format(value))
-            widget.setCurrentIndex(index)
+            select_combo(widget, value)
         elif isinstance(widget, QtWidgets.QAbstractButton) and widget.isCheckable():
             widget.setChecked(bool(value))
         elif isinstance(widget, QtWidgets.QSpinBox):
