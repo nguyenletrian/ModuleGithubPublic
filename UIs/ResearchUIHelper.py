@@ -1,6 +1,9 @@
 """Reusable Qt UI lookup/actions for NLTA Research generated scripts.
 No Maya dependency. No automatic action on import.
 """
+import os
+import time
+
 try:
     from PySide6 import QtWidgets, QtCore
 except ImportError:
@@ -161,11 +164,150 @@ def select_combo(widget, value):
     return widget.currentText()
 
 
+def browse_file(widget, value, timeout_ms=5000):
+    """Click Browse and accept one existing file through a newly opened Qt dialog.
+
+    Uses the main Qt thread and a timer, which also runs inside modal exec().
+    Temporarily requests non-native dialogs; no OS-wide keyboard automation.
+    """
+    if not isinstance(widget, QtWidgets.QAbstractButton):
+        raise TypeError("Browse File requires an AbstractButton")
+    if not widget.isVisible() or not widget.isEnabled():
+        raise RuntimeError("Browse File button is hidden or disabled")
+    if not isinstance(value, (str, os.PathLike)) or not str(value).strip():
+        raise ValueError("Browse File requires an existing file path")
+    path = os.path.abspath(os.path.expanduser(os.path.expandvars(os.fspath(value))))
+    if not os.path.isfile(path):
+        raise ValueError("Browse File: file does not exist: " + path)
+
+    app = QtWidgets.QApplication.instance()
+    if app is None or QtCore.QThread.currentThread() != app.thread():
+        raise RuntimeError("Browse File must run in the Qt main thread")
+    if app.activeModalWidget() not in (None, widget.window()):
+        raise RuntimeError("Browse File: another modal window is already active")
+    owner = widget.window()
+    existing = [w for w in app.topLevelWidgets()
+                if isinstance(w, QtWidgets.QFileDialog) and w.isVisible()]
+    loop = QtCore.QEventLoop()
+    timer = QtCore.QTimer()
+    timer.setInterval(40)
+    deadline = time.monotonic() + max(1, timeout_ms) / 1000.0
+    state = {"dialog": None, "result": None, "error": None}
+    native_flag = getattr(QtCore.Qt, "AA_DontUseNativeDialogs", None)
+    if native_flag is None:
+        native_flag = QtCore.Qt.ApplicationAttribute.AA_DontUseNativeDialogs
+    old_native = app.testAttribute(native_flag)
+
+    def finish(error=None, result=None):
+        state["error"], state["result"] = error, result
+        timer.stop()
+        if loop.isRunning():
+            loop.quit()
+
+    def same_file(a, b):
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+    def belongs(dialog):
+        parent = dialog.parentWidget()
+        if parent is None:
+            return app.activeModalWidget() is dialog
+        while parent is not None:
+            if parent is owner:
+                return True
+            parent = parent.parentWidget()
+        return False
+
+    def poll():
+        if state["result"] is not None or state["error"] is not None:
+            return
+        try:
+            dialog = state["dialog"]
+            if dialog is None:
+                candidates = [w for w in app.topLevelWidgets()
+                              if isinstance(w, QtWidgets.QFileDialog)
+                              and w.isVisible() and w not in existing and belongs(w)]
+                if len(candidates) > 1:
+                    finish(RuntimeError("Browse File: multiple matching dialogs; choose manually"))
+                    return
+                if not candidates:
+                    if time.monotonic() >= deadline:
+                        finish(RuntimeError("Browse File: no supported Qt file dialog found"))
+                    return
+                dialog = state["dialog"] = candidates[0]
+
+                def accepted():
+                    try:
+                        files = dialog.selectedFiles()
+                        if len(files) != 1 or not same_file(files[0], path):
+                            finish(RuntimeError("Browse File: accepted path did not match requested file"))
+                        else:
+                            finish(result=path)
+                    except (RuntimeError, TypeError, OSError) as exc:
+                        finish(exc)
+
+                def rejected():
+                    if state["error"] is None and state["result"] is None:
+                        finish(RuntimeError("Browse File: dialog was cancelled"))
+
+                dialog.accepted.connect(accepted)
+                dialog.rejected.connect(rejected)
+                if (dialog.acceptMode() != QtWidgets.QFileDialog.AcceptOpen
+                        or dialog.fileMode() == QtWidgets.QFileDialog.Directory):
+                    finish(RuntimeError("Browse File: expected an Open File dialog, not Save or Folder"))
+                    # Only close the dialog opened by this action.
+                    dialog.reject()
+                    return
+                dialog.setDirectory(os.path.dirname(path))
+                dialog.selectFile(path)
+                files = dialog.selectedFiles()
+                if len(files) != 1 or not same_file(files[0], path):
+                    finish(RuntimeError("Browse File: Qt did not select the requested file"))
+                    dialog.reject()
+                    return
+                # QFileDialog validates selection and emits its normal accepted
+                # signal, allowing getOpenFileName() and tool callbacks to run.
+                dialog.accept()
+            if state["result"] is None and state["error"] is None and time.monotonic() >= deadline:
+                finish(RuntimeError("Browse File: dialog did not accept the selected file"))
+                if dialog.isVisible():
+                    dialog.reject()
+        except (RuntimeError, TypeError, ValueError, OSError, AttributeError) as exc:
+            finish(exc)
+            dialog = state["dialog"]
+            if dialog is not None:
+                try:
+                    if dialog.isVisible():
+                        dialog.reject()
+                except RuntimeError:
+                    pass
+
+    try:
+        # Native Windows dialogs may not pump Qt timers. Request the Qt widget
+        # dialog before the click and restore the app attribute afterwards.
+        app.setAttribute(native_flag, True)
+        timer.timeout.connect(poll)
+        timer.start()
+        widget.click()
+        if state["result"] is None and state["error"] is None:
+            if hasattr(loop, "exec"):
+                loop.exec()
+            else:
+                loop.exec_()
+        if state["error"] is not None:
+            raise state["error"]
+        if state["result"] is None:
+            raise RuntimeError("Browse File: file selection was not confirmed")
+        return state["result"]
+    finally:
+        timer.stop()
+        app.setAttribute(native_flag, old_native)
+
+
 def interact(window_title, target_type, target_show="", previous_type="", previous_show="",
              action="Read", value=None):
     """Find exactly one widget and perform an action.
 
-    Supported: Read, Click, Fill (legacy), Check, Uncheck, Select, Set Value.
+    Supported: Read, Click, Fill (legacy), Check, Uncheck, Select, Set Value, Browse File.
     Check/Uncheck are idempotent; Click toggles checkboxes.
     Qt widgets must be accessed from Maya's main UI thread.
     """
@@ -178,6 +320,9 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
         if action == "read":
             index = widget.currentIndex()
             return widget.tabText(index) if index >= 0 else ""
+
+    if action == "browse file":
+        return browse_file(widget, value)
 
     if action == "read":
         if isinstance(widget, QtWidgets.QLineEdit):
