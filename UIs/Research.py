@@ -3,6 +3,7 @@ import sys
 import ast
 import hashlib
 import json
+import math
 import shutil
 import importlib.machinery
 import importlib.util
@@ -1068,6 +1069,62 @@ def UniqueTargetName(widget):
     return name if len(matching) == 1 else ""
 
 
+_MUTABLE_GENERATOR_TYPES = {
+    "QComboBox", "QLineEdit", "QTextEdit", "QPlainTextEdit", "QAbstractSpinBox",
+}
+
+
+def StableGeneratorAnchor(widget, previous):
+    """Check the exact helper locator before dropping mutable target text."""
+    path = HelperSourcePath()
+    spec = importlib.util.spec_from_file_location("_NLTA_ResearchLocatorCheck", str(path))
+    helper = importlib.util.module_from_spec(spec)
+    exec(compile(path.read_bytes(), str(path), "exec"), helper.__dict__)
+    anchors = ([previous] if previous is not None else []) + helper.preceding(widget)
+    seen = set()
+    for anchor in anchors:
+        if not isinstance(anchor, (QtWidgets.QLabel, QtWidgets.QAbstractButton)):
+            continue
+        anchor_type = WidgetKind(anchor)
+        anchor_show = helper.widget_show(anchor)
+        key = (anchor_type, anchor_show)
+        if not anchor_show or key in seen:
+            continue
+        seen.add(key)
+        try:
+            found = helper.locate(widget.window().windowTitle(), WidgetKind(widget),
+                                  previous_type=anchor_type, previous_show=anchor_show)
+            if found == widget:
+                return key
+        except RuntimeError:
+            continue
+    return None
+
+
+def GeneratorActionValue(widget):
+    """Default to the selected value, not an example or a mutable locator."""
+    if isinstance(widget, QtWidgets.QComboBox):
+        return "Select", widget.currentText()
+    if isinstance(widget, QtWidgets.QLineEdit):
+        if widget.echoMode() != QtWidgets.QLineEdit.Normal:
+            return "Read", ""
+        return "Fill", widget.text()
+    if isinstance(widget, (QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
+        return "Fill", widget.toPlainText()
+    if isinstance(widget, (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox)):
+        return "Set Value", str(widget.value())
+    if isinstance(widget, QtWidgets.QRadioButton):
+        return "Select", ""
+    if isinstance(widget, QtWidgets.QAbstractButton):
+        label = str(GetUIDisplay(widget)).strip().rstrip(".…").strip().casefold()
+        if label == "browse":
+            return "Browse File", ""
+        if widget.isCheckable():
+            return ("Check" if widget.isChecked() else "Uncheck"), ""
+        return "Click", ""
+    return "Read", ""
+
+
 def UpdateGeneratorFromSelection(*args):
     fields = ("genPrevType", "genPrevShow", "genTargetType", "genTargetShow", "genTargetName")
     if not all(UI.get(k) is not None for k in fields):
@@ -1076,6 +1133,7 @@ def UpdateGeneratorFromSelection(*args):
     target = item.data(0, QtCore.Qt.UserRole) if item else None
     for key in fields:
         UI[key].clear()
+    UI["genValue"].clear()
     tab, title = SelectedTab()
     if UI.get("click") is not None:
         UI["click"].setEnabled(tab is not None and bool(title))
@@ -1093,22 +1151,38 @@ def UpdateGeneratorFromSelection(*args):
         return
     try:
         previous = AdjacentLabel(target)
-        UI["genPrevType"].setText(WidgetKind(previous) if previous else "")
-        UI["genPrevShow"].setText(str(GetUIDisplay(previous)) if previous else "")
-        UI["genTargetType"].setText(WidgetKind(target))
-        UI["genTargetShow"].setText(str(GetUIDisplay(target)))
-        UI["genTargetName"].setText(UniqueTargetName(target))
-        if isinstance(target, QtWidgets.QAbstractButton):
-            label = str(GetUIDisplay(target)).strip().rstrip(".…").strip().casefold()
-            if label == "browse":
-                UI["genMode"].setCurrentText("Get Action")
-                UI["genAction"].setCurrentText("Browse File")
+        previous_type = WidgetKind(previous) if previous is not None else ""
+        previous_show = str(GetUIDisplay(previous)) if previous is not None else ""
+        target_type = WidgetKind(target)
+        target_name = UniqueTargetName(target)
+        target_show = str(GetUIDisplay(target))
+        if isinstance(target, QtWidgets.QLineEdit) and target.echoMode() != QtWidgets.QLineEdit.Normal:
+            target_show = target.placeholderText()
+        if target_type in _MUTABLE_GENERATOR_TYPES:
+            if target_name:
+                target_show = ""
             else:
-                UI["genAction"].setCurrentText("Click")
-        else:
-            UI["genAction"].setCurrentText("Fill")
-    except (RuntimeError, TypeError):
-        pass
+                try:
+                    anchor = StableGeneratorAnchor(target, previous)
+                except (OSError, ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+                    anchor = None
+                if anchor is not None:
+                    previous_type, previous_show = anchor
+                    target_show = ""
+                else:
+                    cmds.warning("Research: no unique stable locator; Target Show may change.")
+        UI["genPrevType"].setText(previous_type)
+        UI["genPrevShow"].setText(previous_show)
+        UI["genTargetType"].setText(target_type)
+        UI["genTargetShow"].setText(target_show)
+        UI["genTargetName"].setText(target_name)
+        action, value = GeneratorActionValue(target)
+        UI["genMode"].setCurrentText("Get Action")
+        UI["genAction"].setCurrentText(action)
+        UI["genValue"].setPlainText(value)
+        UpdateGeneratorMode()
+    except (RuntimeError, TypeError, AttributeError) as error:
+        cmds.warning("Research: cannot prepare widget action: {}".format(error))
 
 
 HELPER_FILENAME = "ResearchUIHelper.py"
@@ -1139,6 +1213,7 @@ def InstallScriptHelper(script_path):
                 "66ca7df4434540946d55ff14b893235d40f6f51c",  # Named tabs
                 "fc6cbfcf42194754d76eec0a0615b48335c4bf4f",  # Combo activation
                 "3c52ffbb34953fc31a7cd5112140c5deca720c07",  # Browse File
+                "7ca8a4e3e120230bfff71aa18c125c06849fa355",  # Object Name
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -1369,9 +1444,31 @@ def GenerateUICode(*args):
         source = GenerateDoubleClickCode(params)
     else:
         if method == "interact":
-            value = "Example" if action == "Fill" else None
-            if action == "Browse File":
-                value = UI["genValue"].text().strip() or "D:/path/to/file.json"
+            value = None
+            if action in ("Fill", "Select", "Set Value", "Browse File"):
+                value_text = UI["genValue"].toPlainText()
+                if action == "Browse File":
+                    value = value_text.strip()
+                    if not value:
+                        cmds.warning("Get Code: enter File Path for Browse File.")
+                        return
+                elif action == "Set Value" or (action == "Fill" and targetType == "QAbstractSpinBox"):
+                    try:
+                        value = int(value_text)
+                    except ValueError:
+                        try:
+                            value = float(value_text)
+                            if not math.isfinite(value):
+                                raise ValueError("Non-finite value")
+                        except ValueError:
+                            cmds.warning("Get Code: enter a numeric Value.")
+                            return
+                elif action == "Select" and targetType == "QRadioButton":
+                    value = None
+                elif action == "Select" and targetType in ("QTabBar", "QTabWidget"):
+                    value = value_text or targetShow
+                else:
+                    value = value_text
             params.extend([
                 "    action={!r},".format(action),
                 "    value={!r},".format(value),
@@ -1386,9 +1483,15 @@ def UpdateGeneratorMode(*args):
     """Action selector is irrelevant when returning the QWidget itself."""
     is_action = UI["genMode"].currentText() == "Get Action"
     UI["genAction"].setEnabled(is_action)
-    is_browse = is_action and UI["genAction"].currentText() == "Browse File"
-    UI["genValue"].setVisible(is_browse)
-    UI["genValueLabel"].setVisible(is_browse)
+    action = UI["genAction"].currentText()
+    has_value = is_action and action in ("Fill", "Select", "Set Value", "Browse File")
+    if action == "Select" and UI["genTargetType"].text() == "QRadioButton":
+        has_value = False
+    UI["genValue"].setVisible(has_value)
+    UI["genValueLabel"].setVisible(has_value)
+    UI["genValueLabel"].setText("File Path" if action == "Browse File" else "Value")
+    UI["genValue"].setPlaceholderText(
+        "Absolute path to an existing file" if action == "Browse File" else "Value to apply")
 
 def CopyGeneratedCode(*args):
     QtWidgets.QApplication.clipboard().setText(UI["generatedCode"].toPlainText())
@@ -1823,9 +1926,10 @@ def CreateUI(data):
         "Fill", "Click", "Double Click", "Read", "Check", "Uncheck", "Select", "Set Value", "Browse File"
     ])
     generator.addRow("Action", UI["genAction"])
-    UI["genValueLabel"] = QtWidgets.QLabel("File Path")
-    UI["genValue"] = QtWidgets.QLineEdit()
-    UI["genValue"].setPlaceholderText("Absolute path to an existing file")
+    UI["genValueLabel"] = QtWidgets.QLabel("Value")
+    UI["genValue"] = QtWidgets.QPlainTextEdit()
+    UI["genValue"].setMaximumHeight(52)
+    UI["genValue"].setPlaceholderText("Value to apply")
     generator.addRow(UI["genValueLabel"], UI["genValue"])
     UI["genAction"].currentIndexChanged.connect(UpdateGeneratorMode)
     UpdateGeneratorMode()
