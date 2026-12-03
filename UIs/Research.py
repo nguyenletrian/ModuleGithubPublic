@@ -1,6 +1,7 @@
 import os
 import sys
 import ast
+import hashlib
 import json
 import shutil
 import importlib.machinery
@@ -1016,6 +1017,39 @@ def AdjacentLabel(widget):
     return None
 
 
+def SelectedTab():
+    """Return a selected Tab Text entry, not the currently active tab label."""
+    tree = UI.get("tree")
+    item = tree.currentItem() if tree is not None else None
+    if item is None:
+        return None, ""
+    widget = item.data(0, QtCore.Qt.UserRole)
+    entry = item.data(0, QtCore.Qt.UserRole + 1)
+    if (isinstance(widget, QtWidgets.QTabBar) and isinstance(entry, dict)
+            and entry.get("type") == "Tab Text"):
+        return widget, entry.get("text", "")
+    return None, ""
+
+
+def ClickSelectedTab(*args):
+    """Perform only the explicit tab click requested in UI Explorer."""
+    try:
+        widget, title = SelectedTab()
+        if widget is None or not title:
+            cmds.warning("Click: select a Tab Text entry in UI Explorer.")
+            return
+        # Load the shipped helper directly, not a stale script-local copy.
+        path = HelperSourcePath()
+        spec = importlib.util.spec_from_file_location("_NLTA_ResearchTabHelper", str(path))
+        helper = importlib.util.module_from_spec(spec)
+        exec(compile(path.read_bytes(), str(path), "exec"), helper.__dict__)
+        result = helper.select_tab(widget, title)
+        print("NLTA Research: selected tab {!r}.".format(result))
+        return result
+    except (RuntimeError, ReferenceError, TypeError, ValueError, OSError, ImportError, AttributeError) as error:
+        cmds.warning("Click Tab failed: {}".format(error))
+
+
 def UpdateGeneratorFromSelection(*args):
     fields = ("genPrevType", "genPrevShow", "genTargetType", "genTargetShow")
     if not all(UI.get(k) is not None for k in fields):
@@ -1024,10 +1058,18 @@ def UpdateGeneratorFromSelection(*args):
     target = item.data(0, QtCore.Qt.UserRole) if item else None
     for key in fields:
         UI[key].clear()
+    tab, title = SelectedTab()
+    if UI.get("click") is not None:
+        UI["click"].setEnabled(tab is not None and bool(title))
     if target is None:
         return
-    # Model items, tabs and graphics items are snapshots, NOT QWidget targets.
-    # Keep the existing Qt-code generator from generating a false locator.
+    if tab is not None and title:
+        UI["genTargetType"].setText("QTabBar")
+        UI["genTargetShow"].setText(title)
+        UI["genMode"].setCurrentText("Get Action")
+        UI["genAction"].setCurrentText("Click")
+        return
+    # Other model items and graphics snapshots are not QWidget targets.
     if item.data(0, QtCore.Qt.UserRole + 1):
         return
     try:
@@ -1053,13 +1095,22 @@ def HelperSourcePath():
 
 
 def InstallScriptHelper(script_path):
-    """Copy helper alongside the script; never silently overwrite existing helper."""
+    """Install the helper; upgrade only an exact known unmodified old copy."""
     source = HelperSourcePath()
     destination = Path(script_path).resolve().parent / HELPER_FILENAME
     if not source.is_file():
         raise RuntimeError("Missing helper next to Research.py: {}".format(source))
-    if source.resolve() != destination.resolve() and not destination.exists():
-        shutil.copy2(str(source), str(destination))
+    if source.resolve() != destination.resolve():
+        if not destination.exists():
+            shutil.copy2(str(source), str(destination))
+        else:
+            # Git blob hash of the original helper, accounting for checkout EOLs.
+            data = destination.read_bytes()
+            lf = data.replace(b"\r\n", b"\n")
+            old_hashes = {hashlib.sha1(b"blob %d\0" % len(blob) + blob).hexdigest()
+                          for blob in (data, lf, lf.replace(b"\n", b"\r\n"))}
+            if "3436994788312114699ba84830390040eaf6cb71" in old_hashes:
+                shutil.copy2(str(source), str(destination))
     return destination
 
 def GenerateDoubleClickCode(params):
@@ -1667,7 +1718,7 @@ def CreateUI(data):
         ("Open Module Folder", "openModuleFolder", OpenModuleFolder),
         ("Open Source", "openSource", OpenModuleSource),
         ("Read", "read", ReadUIData),
-        ("Click", "click", None),
+        ("Click", "click", ClickSelectedTab),
         ("Fill", "fill", None),
         ("Add Workflow", "addWorkflow", None),
         ("Run Workflow", "runWorkflow", None),
@@ -1680,6 +1731,7 @@ def CreateUI(data):
         else:
             button.clicked.connect(function)
         actions.addWidget(button, i // 2, i % 2)
+    UI["click"].setEnabled(False)
     rightLayout.addLayout(actions)
 
     rightLayout.addWidget(QtWidgets.QLabel("SOURCE RESULTS (double-click to open)"))
