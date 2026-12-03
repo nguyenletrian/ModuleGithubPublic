@@ -57,6 +57,36 @@ def preceding(widget):
     return results
 
 
+def tab_indices(widget, title):
+    """Find tabs by their label (or tooltip for an untitled tab), not index."""
+    if not isinstance(widget, (QtWidgets.QTabBar, QtWidgets.QTabWidget)):
+        return []
+    return [i for i in range(widget.count())
+            if (widget.tabText(i) or widget.tabToolTip(i)) == title]
+
+
+def select_tab(widget, title):
+    """Select one enabled, visible tab; never guess between duplicate names."""
+    indices = tab_indices(widget, title)
+    if len(indices) != 1:
+        raise RuntimeError("Tab {!r}: expected one match, found {}".format(title, len(indices)))
+    index = indices[0]
+    bar = widget.tabBar() if isinstance(widget, QtWidgets.QTabWidget) else widget
+    if not bar.isVisible() or not bar.isEnabled() or not bar.isTabEnabled(index):
+        raise RuntimeError("Tab is hidden or disabled: {!r}".format(title))
+    if hasattr(bar, "isTabVisible") and not bar.isTabVisible(index):
+        raise RuntimeError("Tab is hidden: {!r}".format(title))
+    # Use the owning tab widget when available to synchronize its page.
+    owner = bar.parentWidget()
+    if isinstance(owner, QtWidgets.QTabWidget) and owner.tabBar() is bar:
+        owner.setCurrentIndex(index)
+    else:
+        widget.setCurrentIndex(index)
+    if widget.currentIndex() != index:
+        raise RuntimeError("Could not select tab: {!r}".format(title))
+    return widget.tabText(index) or widget.tabToolTip(index)
+
+
 def locate(window_title, target_type, target_show="", previous_type="", previous_show=""):
     app = QtWidgets.QApplication.instance()
     if app is None: raise RuntimeError("Qt application is not running")
@@ -68,8 +98,14 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
     candidates = []
     for widget in widgets:
         try:
-            if widget_kind(widget) != target_type: continue
-            if target_show and widget_show(widget) != target_show: continue
+            if target_type in ("QTabBar", "QTabWidget"):
+                if not isinstance(widget, getattr(QtWidgets, target_type)):
+                    continue
+                if target_show and not tab_indices(widget, target_show):
+                    continue
+            else:
+                if widget_kind(widget) != target_type: continue
+                if target_show and widget_show(widget) != target_show: continue
             if previous_type or previous_show:
                 if not any((not previous_type or widget_kind(prev) == previous_type) and
                            (not previous_show or widget_show(prev) == previous_show)
@@ -93,6 +129,13 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
     """
     widget = locate(window_title, target_type, target_show, previous_type, previous_show)
     action = str(action).strip().casefold().replace("_", " ")
+
+    if isinstance(widget, (QtWidgets.QTabBar, QtWidgets.QTabWidget)):
+        if action in ("click", "select"):
+            return select_tab(widget, target_show if value is None else str(value))
+        if action == "read":
+            index = widget.currentIndex()
+            return widget.tabText(index) if index >= 0 else ""
 
     if action == "read":
         if isinstance(widget, QtWidgets.QLineEdit):
