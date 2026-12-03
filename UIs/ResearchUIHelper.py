@@ -113,7 +113,10 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
         return None
     if len(windows) != 1:
         raise RuntimeError("Expected one window {!r}, found {}".format(window_title, len(windows)))
-    widgets = [windows[0]] + windows[0].findChildren(QtWidgets.QWidget)
+    # Child tool windows (including Research Popup Inspector) have their own
+    # window scope. Never match their widgets as part of the target dialog.
+    widgets = [windows[0]] + [w for w in windows[0].findChildren(QtWidgets.QWidget)
+                              if w.window() == windows[0]]
     candidates = []
     for widget in widgets:
         try:
@@ -419,7 +422,7 @@ def click_with_confirmation(widget, confirm_window, confirm_button, confirm_time
                     finish(RuntimeError("Confirm Dialog: another modal is active; handle manually"))
                     return
                 buttons = [b for b in dialog.findChildren(QtWidgets.QAbstractButton)
-                           if b.isVisible() and b.text() == confirm_button]
+                           if b.window() == dialog and b.isVisible() and b.text() == confirm_button]
                 if len(buttons) > 1:
                     finish(RuntimeError("Confirm Dialog: multiple matching buttons; handle manually"))
                     return
