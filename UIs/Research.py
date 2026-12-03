@@ -1079,7 +1079,12 @@ def UpdateGeneratorFromSelection(*args):
         UI["genTargetType"].setText(WidgetKind(target))
         UI["genTargetShow"].setText(str(GetUIDisplay(target)))
         if isinstance(target, QtWidgets.QAbstractButton):
-            UI["genAction"].setCurrentText("Click")
+            label = str(GetUIDisplay(target)).strip().rstrip(".…").strip().casefold()
+            if label == "browse":
+                UI["genMode"].setCurrentText("Get Action")
+                UI["genAction"].setCurrentText("Browse File")
+            else:
+                UI["genAction"].setCurrentText("Click")
         else:
             UI["genAction"].setCurrentText("Fill")
     except (RuntimeError, TypeError):
@@ -1112,6 +1117,7 @@ def InstallScriptHelper(script_path):
             known_helpers = {
                 "3436994788312114699ba84830390040eaf6cb71",  # Original
                 "66ca7df4434540946d55ff14b893235d40f6f51c",  # Named tabs
+                "fc6cbfcf42194754d76eec0a0615b48335c4bf4f",  # Combo activation
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -1333,6 +1339,8 @@ def GenerateUICode(*args):
     else:
         if method == "interact":
             value = "Example" if action == "Fill" else None
+            if action == "Browse File":
+                value = UI["genValue"].text().strip() or "D:/path/to/file.json"
             params.extend([
                 "    action={!r},".format(action),
                 "    value={!r},".format(value),
@@ -1345,7 +1353,11 @@ def GenerateUICode(*args):
 
 def UpdateGeneratorMode(*args):
     """Action selector is irrelevant when returning the QWidget itself."""
-    UI["genAction"].setEnabled(UI["genMode"].currentText() == "Get Action")
+    is_action = UI["genMode"].currentText() == "Get Action"
+    UI["genAction"].setEnabled(is_action)
+    is_browse = is_action and UI["genAction"].currentText() == "Browse File"
+    UI["genValue"].setVisible(is_browse)
+    UI["genValueLabel"].setVisible(is_browse)
 
 def CopyGeneratedCode(*args):
     QtWidgets.QApplication.clipboard().setText(UI["generatedCode"].toPlainText())
@@ -1775,9 +1787,14 @@ def CreateUI(data):
     generator.addRow("Output", UI["genMode"])
     UI["genAction"] = QtWidgets.QComboBox()
     UI["genAction"].addItems([
-        "Fill", "Click", "Double Click", "Read", "Check", "Uncheck", "Select", "Set Value"
+        "Fill", "Click", "Double Click", "Read", "Check", "Uncheck", "Select", "Set Value", "Browse File"
     ])
     generator.addRow("Action", UI["genAction"])
+    UI["genValueLabel"] = QtWidgets.QLabel("File Path")
+    UI["genValue"] = QtWidgets.QLineEdit()
+    UI["genValue"].setPlaceholderText("Absolute path to an existing file")
+    generator.addRow(UI["genValueLabel"], UI["genValue"])
+    UI["genAction"].currentIndexChanged.connect(UpdateGeneratorMode)
     UpdateGeneratorMode()
     codeLayout.addLayout(generator)
     UI["getCode"] = QtWidgets.QPushButton("Get Code")
