@@ -412,6 +412,8 @@ def ReadUIData(*args):
             lines.append("\n--- Visible text descendants (up to 80) ---")
             count = 0
             for child in widget.findChildren(QtWidgets.QWidget):
+                if child.window() != widget.window():
+                    continue
                 if count >= 80:
                     break
                 if isinstance(child, QtWidgets.QLineEdit):
@@ -1271,6 +1273,7 @@ def InstallScriptHelper(script_path):
                 "fc6cbfcf42194754d76eec0a0615b48335c4bf4f",  # Combo activation
                 "3c52ffbb34953fc31a7cd5112140c5deca720c07",  # Browse File
                 "7ca8a4e3e120230bfff71aa18c125c06849fa355",  # Object Name
+                "472dfdcc954b8e131c0b4aa41010ab1f38113345",  # Confirm Dialog
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
