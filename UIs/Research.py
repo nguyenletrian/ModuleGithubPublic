@@ -1050,8 +1050,26 @@ def ClickSelectedTab(*args):
         cmds.warning("Click Tab failed: {}".format(error))
 
 
+def UniqueTargetName(widget):
+    """Use objectName only when unique among matching widget types in the window."""
+    name = widget.objectName()
+    if not name:
+        return ""
+    window = widget.window()
+    kind = WidgetKind(widget)
+    if isinstance(widget, QtWidgets.QTabBar):
+        matching = [w for w in window.findChildren(QtWidgets.QTabBar)
+                    if w.objectName() == name]
+        if window is widget:
+            matching.append(window)
+    else:
+        matching = [w for w in [window] + window.findChildren(QtWidgets.QWidget)
+                    if w.objectName() == name and WidgetKind(w) == kind]
+    return name if len(matching) == 1 else ""
+
+
 def UpdateGeneratorFromSelection(*args):
-    fields = ("genPrevType", "genPrevShow", "genTargetType", "genTargetShow")
+    fields = ("genPrevType", "genPrevShow", "genTargetType", "genTargetShow", "genTargetName")
     if not all(UI.get(k) is not None for k in fields):
         return
     item = UI["tree"].currentItem()
@@ -1066,6 +1084,7 @@ def UpdateGeneratorFromSelection(*args):
     if tab is not None and title:
         UI["genTargetType"].setText("QTabBar")
         UI["genTargetShow"].setText(title)
+        UI["genTargetName"].setText(UniqueTargetName(tab))
         UI["genMode"].setCurrentText("Get Action")
         UI["genAction"].setCurrentText("Click")
         return
@@ -1078,6 +1097,7 @@ def UpdateGeneratorFromSelection(*args):
         UI["genPrevShow"].setText(str(GetUIDisplay(previous)) if previous else "")
         UI["genTargetType"].setText(WidgetKind(target))
         UI["genTargetShow"].setText(str(GetUIDisplay(target)))
+        UI["genTargetName"].setText(UniqueTargetName(target))
         if isinstance(target, QtWidgets.QAbstractButton):
             label = str(GetUIDisplay(target)).strip().rstrip(".…").strip().casefold()
             if label == "browse":
@@ -1118,6 +1138,7 @@ def InstallScriptHelper(script_path):
                 "3436994788312114699ba84830390040eaf6cb71",  # Original
                 "66ca7df4434540946d55ff14b893235d40f6f51c",  # Named tabs
                 "fc6cbfcf42194754d76eec0a0615b48335c4bf4f",  # Combo activation
+                "3c52ffbb34953fc31a7cd5112140c5deca720c07",  # Browse File
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -1136,7 +1157,7 @@ try:
     result = ResearchUIHelper.locate(**_research_find)
 except RuntimeError as error:
     # A zero-candidate or multi-candidate result needs a safer Qt fallback.
-    if 'candidate' not in str(error).lower():
+    if _research_find.get('target_name') or 'candidate' not in str(error).lower():
         raise
     _result_error = str(error)
     result = None
@@ -1309,6 +1330,7 @@ def GenerateUICode(*args):
     prevShow = UI["genPrevShow"].text()
     targetType = UI["genTargetType"].text().strip()
     targetShow = UI["genTargetShow"].text()
+    targetName = UI["genTargetName"].text().strip()
 
     mode = UI["genMode"].currentText()
     action = UI["genAction"].currentText()
@@ -1317,9 +1339,16 @@ def GenerateUICode(*args):
         cmds.warning("Get Code: select a UI with Window and Target Type first.")
         return
 
-    if not targetShow and not prevShow:
-        cmds.warning("Get Code: enter Target Show or Previous Show.")
+    if not targetName and not targetShow and not prevShow:
+        cmds.warning("Get Code: enter Object Name, Target Show or Previous Show.")
         return
+
+    # Stable objectName replaces mutable display and previous-widget text.
+    # Tab labels remain necessary to select the intended page.
+    if targetName:
+        if targetType not in ("QTabBar", "QTabWidget"):
+            targetShow = ""
+        prevType, prevShow = "", ""
 
     # Select helper method
     method = "locate" if mode == "Get Widget" else "interact"
@@ -1331,6 +1360,8 @@ def GenerateUICode(*args):
         "    previous_type={!r},".format(prevType),
         "    previous_show={!r},".format(prevShow),
     ]
+    if targetName:
+        params.append("    target_name={!r},".format(targetName))
 
     # Double Click uses Qt's native mouse-double-click event, because older
     # ResearchUIHelper.interact() versions do not implement this action.
@@ -1777,11 +1808,13 @@ def CreateUI(data):
         ("Previous Type", "genPrevType"),
         ("Previous Show", "genPrevShow"),
         ("Target Type", "genTargetType"),
+        ("Object Name", "genTargetName"),
         ("Target Show", "genTargetShow"),
     ]:
         field = QtWidgets.QLineEdit()
         UI[key] = field
         generator.addRow(label, field)
+    UI["genTargetName"].setPlaceholderText("Unique Qt objectName (preferred)")
     UI["genMode"] = QtWidgets.QComboBox()
     UI["genMode"].addItems(["Get Widget", "Get Action"])
     generator.addRow("Output", UI["genMode"])
