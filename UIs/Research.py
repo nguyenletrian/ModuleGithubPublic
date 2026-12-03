@@ -24,7 +24,59 @@ import NLTA_General
 UI = {}
 
 
+def _WithResearchUI(state, function, *args):
+    """Keep main and popup panels isolated while reusing their existing slots."""
+    global UI
+    previous = UI
+    UI = state
+    try:
+        result = function(*args)
+        if function is GenerateUICode and state.get("popupMain") is not None and result:
+            main = state["popupMain"]
+            main["lastPopupCode"] = result
+            try:
+                main["copyPopupCode"].setEnabled(True)
+            except RuntimeError:
+                pass
+        return result
+    finally:
+        UI = previous
+
+
+def _ConnectResearch(signal, function):
+    state = UI
+    signal.connect(lambda *args: _WithResearchUI(state, function, *args))
+
+
+def _IsResearchWindow(window):
+    try:
+        while window is not None:
+            if window.objectName() in ("NLTA_ResearchWidget", "NLTA_ResearchPopupInspector"):
+                return True
+            window = window.parentWidget()
+    except RuntimeError:
+        pass
+    return False
+
+
+def _RefreshPopupTarget(*args):
+    target = UI.get("popupTarget")
+    combo = UI["window"]
+    combo.blockSignals(True)
+    try:
+        combo.clear()
+        if target is not None and target.isVisible():
+            combo.addItem(target.windowTitle(), target)
+    except RuntimeError:
+        pass
+    finally:
+        combo.blockSignals(False)
+    LoadHierarchy()
+
+
 def ReloadWindows(*args):
+    if UI.get("popupTarget") is not None:
+        return _RefreshPopupTarget()
     combo = UI.get("window")
     if combo is None:
         return
@@ -54,7 +106,7 @@ def ReloadWindows(*args):
                     continue
 
                 # Exclude NLTA Research and its owning window
-                if window is inspector or window is inspectorWindow:
+                if window is inspector or window is inspectorWindow or _IsResearchWindow(window):
                     continue
 
                 title = window.windowTitle().strip()
@@ -444,7 +496,7 @@ def LoadHierarchy(*args):
                 childItem.setData(2, QtCore.Qt.UserRole, entry["text"])
 
             for child in widget.children():
-                if isinstance(child, QtWidgets.QWidget):
+                if isinstance(child, QtWidgets.QWidget) and not child.isWindow():
                     AddWidget(child, item)
         except (RuntimeError, ReferenceError, TypeError):
             return
@@ -1060,12 +1112,12 @@ def UniqueTargetName(widget):
     kind = WidgetKind(widget)
     if isinstance(widget, QtWidgets.QTabBar):
         matching = [w for w in window.findChildren(QtWidgets.QTabBar)
-                    if w.objectName() == name]
+                    if w.window() == window and w.objectName() == name]
         if window is widget:
             matching.append(window)
     else:
         matching = [w for w in [window] + window.findChildren(QtWidgets.QWidget)
-                    if w.objectName() == name and WidgetKind(w) == kind]
+                    if w.window() == window and w.objectName() == name and WidgetKind(w) == kind]
     return name if len(matching) == 1 else ""
 
 
@@ -1140,7 +1192,7 @@ def UpdateGeneratorFromSelection(*args):
     UI["genConfirmButton"].clear()
     tab, title = SelectedTab()
     if UI.get("click") is not None:
-        UI["click"].setEnabled(tab is not None and bool(title))
+        UI["click"].setEnabled(UI.get("popupTarget") is None and tab is not None and bool(title))
     if target is None:
         return
     if tab is not None and title:
@@ -1801,30 +1853,130 @@ def RunScript(dialog=None):
         cmds.warning("Run Script failed. See Script Editor traceback.")
 
 
-def CreateUI(data):
-    global UI
-    parent = data["parent"]
-    module = data["module"]
-    layoutFlags = data.get("layoutFlags", {})
+def _CopyLastPopupCode(state):
+    code = state.get("lastPopupCode", "")
+    if code:
+        QtWidgets.QApplication.clipboard().setText(code)
 
-    if cmds.layout(module, exists=True):
-        cmds.deleteUI(module)
-    UI.clear()
 
-    root = cmds.rowColumnLayout(module, numberOfColumns=1, parent=parent)
-    if layoutFlags:
-        cmds.rowColumnLayout(root, e=True, **layoutFlags)
-    host = cmds.columnLayout(adjustableColumn=True, parent=root)
+def _ClosePopupInspector(record):
+    try:
+        inspector = record.get("inspector")
+        if inspector is not None and inspector.isVisible():
+            inspector.close()
+    except RuntimeError:
+        pass
 
+
+def _StopPopupMonitor(state):
+    timer = state.get("popupTimer")
+    try:
+        if timer is not None:
+            timer.stop()
+    except RuntimeError:
+        pass
+    for record in state.get("popupRecords", []):
+        _ClosePopupInspector(record)
+    state["popupRecords"] = []
+    try:
+        button = state.get("inspectPopup")
+        if button is not None:
+            button.blockSignals(True)
+            try:
+                button.setChecked(False)
+                button.setText("Inspect Popup")
+            finally:
+                button.blockSignals(False)
+    except RuntimeError:
+        pass
+
+
+def _OpenPopupInspector(state, target):
+    """Parent the non-modal inspector to the modal target, never alter the target."""
+    dialog = QtWidgets.QDialog(target, QtCore.Qt.Tool)
+    dialog.setObjectName("NLTA_ResearchPopupInspector")
+    dialog.setWindowTitle("NLTA Research / Popup Inspector - " + target.windowTitle())
+    dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
+    dialog.setWindowModality(QtCore.Qt.NonModal)
+    layout = QtWidgets.QVBoxLayout(dialog)
+    layout.setContentsMargins(4, 4, 4, 4)
+    popup_state = {"popupTarget": target, "popupMain": state}
+    try:
+        panel = _WithResearchUI(popup_state, _BuildResearchWidget)
+        layout.addWidget(panel)
+        row = QtWidgets.QHBoxLayout()
+        stop = QtWidgets.QPushButton("Stop Inspect Popup", dialog)
+        close = QtWidgets.QPushButton("Close Inspector", dialog)
+        stop.clicked.connect(lambda *args: _StopPopupMonitor(state))
+        close.clicked.connect(dialog.close)
+        row.addWidget(stop)
+        row.addStretch()
+        row.addWidget(close)
+        layout.addLayout(row)
+        _WithResearchUI(popup_state, _RefreshPopupTarget)
+        screen = target.screen() if hasattr(target, "screen") else QtWidgets.QApplication.primaryScreen()
+        geometry = screen.availableGeometry() if screen is not None else None
+        if geometry is not None:
+            dialog.resize(min(1200, geometry.width() - 30), min(760, geometry.height() - 50))
+            dialog.move(geometry.center() - dialog.rect().center())
+        else:
+            dialog.resize(1150, 700)
+        dialog.show()
+        return dialog
+    except Exception:
+        dialog.close()
+        raise
+
+
+def _PollPopupMonitor(state):
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        return
+    records = state.setdefault("popupRecords", [])
+    for record in list(records):
+        try:
+            alive = record["target"].isVisible()
+        except RuntimeError:
+            alive = False
+        if not alive:
+            _ClosePopupInspector(record)
+            records.remove(record)
+    target = app.activeModalWidget()
+    if target is None or _IsResearchWindow(target):
+        return
+    try:
+        if not target.isVisible() or any(record["target"] is target for record in records):
+            return
+        if target is state["widget"].window():
+            return
+        # Record before showing to avoid reopening on nested event processing.
+        record = {"target": target, "inspector": None}
+        records.append(record)
+        record["inspector"] = _OpenPopupInspector(state, target)
+    except (RuntimeError, ReferenceError, TypeError, AttributeError, ValueError) as error:
+        cmds.warning("Inspect Popup: {}".format(error))
+
+
+def _TogglePopupMonitor(state, checked):
+    if not checked:
+        _StopPopupMonitor(state)
+        return
+    state["inspectPopup"].setText("Inspect Popup (armed)")
+    state["popupTimer"].start()
+    _PollPopupMonitor(state)
+
+
+def _BuildResearchWidget():
     widget = QtWidgets.QWidget()
     widget.setObjectName("NLTA_ResearchWidget")
-    widget.setMinimumWidth(1350)
+    popup = UI.get("popupTarget") is not None
+    widget.setMinimumWidth(0 if popup else 1350)
     main = QtWidgets.QVBoxLayout(widget)
     main.setContentsMargins(5, 5, 5, 5)
     main.setSpacing(5)
 
     header = QtWidgets.QHBoxLayout()
-    header.addWidget(QtWidgets.QLabel("NLTA / RESEARCH"))
+    header.addWidget(QtWidgets.QLabel("NLTA / POPUP INSPECTOR" if popup else "NLTA / RESEARCH"))
     header.addStretch()
     main.addLayout(header)
 
@@ -1844,6 +1996,16 @@ def CreateUI(data):
     windowRow.addWidget(UI["window"], 1)
     windowRow.addWidget(UI["reload"])
     leftLayout.addLayout(windowRow)
+    if popup:
+        UI["window"].setEnabled(False)
+    else:
+        UI["inspectPopup"] = QtWidgets.QPushButton("Inspect Popup")
+        UI["inspectPopup"].setCheckable(True)
+        UI["inspectPopup"].setToolTip("Arm, then open a modal dialog in the target tool.")
+        leftLayout.addWidget(UI["inspectPopup"])
+        UI["copyPopupCode"] = QtWidgets.QPushButton("Copy Last Popup Code")
+        UI["copyPopupCode"].setEnabled(False)
+        leftLayout.addWidget(UI["copyPopupCode"])
 
     searchRow = QtWidgets.QHBoxLayout()
     UI["search"] = QtWidgets.QLineEdit()
@@ -1889,7 +2051,7 @@ def CreateUI(data):
         UI[key] = field
         form.addRow(label, field)
     UI["module"].setPlaceholderText("Module, absolute source path, or Launching: ...")
-    UI["module"].textChanged.connect(UpdateModuleFile)
+    _ConnectResearch(UI["module"].textChanged, UpdateModuleFile)
     rightLayout.addLayout(form)
 
     rightLayout.addWidget(QtWidgets.QLabel("ACTIONS"))
@@ -1911,8 +2073,10 @@ def CreateUI(data):
         UI[key] = button
         if function is None:
             button.setEnabled(False)
+        elif popup and key == "click":
+            button.setEnabled(False)
         else:
-            button.clicked.connect(function)
+            _ConnectResearch(button.clicked, function)
         actions.addWidget(button, i // 2, i % 2)
     UI["click"].setEnabled(False)
     rightLayout.addLayout(actions)
@@ -1970,9 +2134,9 @@ def CreateUI(data):
         UI[key] = QtWidgets.QLineEdit()
         UI[key].setPlaceholderText(placeholder)
         generator.addRow(UI[key + "Label"], UI[key])
-    UI["genAction"].currentIndexChanged.connect(UpdateGeneratorMode)
-    UI["genConfirm"].toggled.connect(UpdateGeneratorMode)
-    UI["genTargetType"].textChanged.connect(UpdateGeneratorMode)
+    _ConnectResearch(UI["genAction"].currentIndexChanged, UpdateGeneratorMode)
+    _ConnectResearch(UI["genConfirm"].toggled, UpdateGeneratorMode)
+    _ConnectResearch(UI["genTargetType"].textChanged, UpdateGeneratorMode)
     UpdateGeneratorMode()
     codeLayout.addLayout(generator)
     UI["getCode"] = QtWidgets.QPushButton("Get Code")
@@ -1999,29 +2163,58 @@ def CreateUI(data):
     UI["openScript"] = QtWidgets.QPushButton("Open Selected File")
     codeLayout.addWidget(UI["openScript"])
     splitter.addWidget(codePanel)
-    splitter.setSizes([390, 490, 480])
+    splitter.setSizes([350, 320, 420] if popup else [390, 490, 480])
+    if popup:
+        # Keep modal inspection read-only; generate/copy code but do not run scripts.
+        UI["newScript"].hide()
+        UI["refreshScripts"].hide()
+        UI["scriptFiles"].hide()
+        UI["openScript"].hide()
+        filesTitle.itemAt(0).widget().hide()
 
     UI["widget"] = widget
-    UI["root"] = root
-    UI["host"] = host
     UI["splitter"] = splitter
     UI["sourceMatches"] = []
 
-    UI["window"].currentIndexChanged.connect(LoadHierarchy)
-    UI["reload"].clicked.connect(ReloadWindows)
-    UI["search"].returnPressed.connect(FindUI)
-    UI["find"].clicked.connect(FindUI)
-    UI["typeFilter"].currentIndexChanged.connect(FindUI)
-    UI["tree"].currentItemChanged.connect(InspectUI)
-    UI["sourceResults"].itemDoubleClicked.connect(OpenSourceResult)
-    UI["tree"].currentItemChanged.connect(UpdateGeneratorFromSelection)
-    UI["genMode"].currentIndexChanged.connect(UpdateGeneratorMode)
-    UI["getCode"].clicked.connect(GenerateUICode)
-    UI["newScript"].clicked.connect(NewScript)
-    UI["copyCode"].clicked.connect(CopyGeneratedCode)
-    UI["refreshScripts"].clicked.connect(RefreshScriptFiles)
-    UI["openScript"].clicked.connect(OpenScript)
-    UI["scriptFiles"].itemDoubleClicked.connect(OpenScript)
+    _ConnectResearch(UI["window"].currentIndexChanged, LoadHierarchy)
+    _ConnectResearch(UI["reload"].clicked, ReloadWindows)
+    _ConnectResearch(UI["search"].returnPressed, FindUI)
+    _ConnectResearch(UI["find"].clicked, FindUI)
+    _ConnectResearch(UI["typeFilter"].currentIndexChanged, FindUI)
+    _ConnectResearch(UI["tree"].currentItemChanged, InspectUI)
+    _ConnectResearch(UI["sourceResults"].itemDoubleClicked, OpenSourceResult)
+    _ConnectResearch(UI["tree"].currentItemChanged, UpdateGeneratorFromSelection)
+    _ConnectResearch(UI["genMode"].currentIndexChanged, UpdateGeneratorMode)
+    _ConnectResearch(UI["getCode"].clicked, GenerateUICode)
+    _ConnectResearch(UI["newScript"].clicked, NewScript)
+    _ConnectResearch(UI["copyCode"].clicked, CopyGeneratedCode)
+    _ConnectResearch(UI["refreshScripts"].clicked, RefreshScriptFiles)
+    _ConnectResearch(UI["openScript"].clicked, OpenScript)
+    _ConnectResearch(UI["scriptFiles"].itemDoubleClicked, OpenScript)
+
+    return widget
+
+
+def CreateUI(data):
+    global UI
+    parent = data["parent"]
+    module = data["module"]
+    layoutFlags = data.get("layoutFlags", {})
+
+    if cmds.layout(module, exists=True):
+        cmds.deleteUI(module)
+    if UI.get("popupTimer") is not None:
+        _StopPopupMonitor(UI)
+    UI = {}
+
+    root = cmds.rowColumnLayout(module, numberOfColumns=1, parent=parent)
+    if layoutFlags:
+        cmds.rowColumnLayout(root, e=True, **layoutFlags)
+    host = cmds.columnLayout(adjustableColumn=True, parent=root)
+
+    widget = _BuildResearchWidget()
+    UI["root"] = root
+    UI["host"] = host
 
     mayaPointer = omui.MQtUtil.findLayout(host)
     if mayaPointer is None:
@@ -2030,6 +2223,12 @@ def CreateUI(data):
     qtPointer = int(getCppPointer(widget)[0])
     omui.MQtUtil.addWidgetToMayaLayout(qtPointer, int(mayaPointer))
 
+    UI["popupTimer"] = QtCore.QTimer(widget)
+    UI["popupTimer"].setInterval(200)
+    state = UI
+    UI["popupTimer"].timeout.connect(lambda: _PollPopupMonitor(state))
+    UI["inspectPopup"].toggled.connect(lambda checked: _TogglePopupMonitor(state, checked))
+    UI["copyPopupCode"].clicked.connect(lambda *args: _CopyLastPopupCode(state))
     ReloadWindows()
     RefreshScriptFiles()
     return root
