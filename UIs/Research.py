@@ -1109,7 +1109,11 @@ def InstallScriptHelper(script_path):
             lf = data.replace(b"\r\n", b"\n")
             old_hashes = {hashlib.sha1(b"blob %d\0" % len(blob) + blob).hexdigest()
                           for blob in (data, lf, lf.replace(b"\n", b"\r\n"))}
-            if "3436994788312114699ba84830390040eaf6cb71" in old_hashes:
+            known_helpers = {
+                "3436994788312114699ba84830390040eaf6cb71",  # Original
+                "66ca7df4434540946d55ff14b893235d40f6f51c",  # Named tabs
+            }
+            if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
     return destination
 
@@ -1603,10 +1607,17 @@ def RunScript(dialog=None):
         compiled = compile(code, source, "exec")
         # Saved files use their own folder for ResearchUIHelper imports.
         # Unsaved drafts use the helper beside Research.py.
-        folder = str(Path(source).resolve().parent) if dialog.currentPath else str(HelperSourcePath().parent)
+        helper_path = InstallScriptHelper(source) if dialog.currentPath else HelperSourcePath()
+        folder = str(helper_path.parent)
         original_path = list(sys.path)
         try:
             sys.path.insert(0, folder)
+            # Refresh the exact helper used by this script. Leave unrelated
+            # or customized helper modules in other folders untouched.
+            cached = sys.modules.get("ResearchUIHelper")
+            cached_path = getattr(cached, "__file__", None)
+            if cached_path and Path(cached_path).resolve() == helper_path.resolve():
+                exec(compile(helper_path.read_bytes(), str(helper_path), "exec"), cached.__dict__)
             namespace = {"__name__": "__main__", "__file__": source}
             exec(compiled, namespace, namespace)
         finally:
