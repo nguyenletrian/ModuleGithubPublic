@@ -102,13 +102,15 @@ def matches_show(widget, desired):
 
 
 def locate(window_title, target_type, target_show="", previous_type="", previous_show="",
-           target_name=""):
-    """An explicit objectName takes precedence over mutable text and anchors."""
+           target_name="", optional=False):
+    """Return None only for a missing window or widget when optional=True."""
 
     app = QtWidgets.QApplication.instance()
     if app is None: raise RuntimeError("Qt application is not running")
     windows = [w for w in app.topLevelWidgets()
                if w.isVisible() and w.windowTitle() == window_title]
+    if not windows and optional:
+        return None
     if len(windows) != 1:
         raise RuntimeError("Expected one window {!r}, found {}".format(window_title, len(windows)))
     widgets = [windows[0]] + windows[0].findChildren(QtWidgets.QWidget)
@@ -141,6 +143,8 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
             candidates.append(widget)
         except (RuntimeError, TypeError):
             continue
+    if not candidates and optional:
+        return None
     if len(candidates) != 1:
         raise RuntimeError(
             "UI locator found {} candidates; expected exactly one | window={!r}, "
@@ -331,17 +335,160 @@ def browse_file(widget, value, timeout_ms=5000):
         app.setAttribute(native_flag, old_native)
 
 
+def click_with_confirmation(widget, confirm_window, confirm_button, confirm_timeout_ms=1500):
+    """Click once, accepting at most one newly opened, explicitly named dialog.
+
+    A QTimer runs inside nested Qt modal event loops. If no matching dialog
+    appears, continue after a bounded grace period. Unknown dialogs are never
+    clicked or dismissed; a blocking modal may require manual dismissal.
+    """
+    app = QtWidgets.QApplication.instance()
+    if app is None or QtCore.QThread.currentThread() != app.thread():
+        raise RuntimeError("Confirm Dialog must run in the Qt main thread")
+    if not isinstance(widget, QtWidgets.QAbstractButton):
+        raise TypeError("Confirm Dialog requires an AbstractButton")
+    if not widget.isVisible() or not widget.isEnabled():
+        raise RuntimeError("Click button is hidden or disabled")
+    if not confirm_window or not confirm_button:
+        raise ValueError("Specify both Confirm Window and Confirm Button")
+    timeout = int(confirm_timeout_ms)
+    if timeout < 1:
+        raise ValueError("Confirm timeout must be positive")
+    owner = widget.window()
+    if app.activeModalWidget() not in (None, owner):
+        raise RuntimeError("Confirm Dialog: another modal window is already active")
+
+    def matching_windows():
+        return [w for w in app.topLevelWidgets()
+                if isinstance(w, QtWidgets.QDialog) and w.isVisible()
+                and w.windowTitle() == confirm_window]
+
+    if matching_windows():
+        raise RuntimeError("Confirm Dialog: matching window already open; handle it explicitly first")
+
+    loop = QtCore.QEventLoop()
+    timer = QtCore.QTimer()
+    timer.setInterval(40)
+    state = {"error": None, "clicked": False, "done": False,
+             "dialog": None, "trigger_returned": False,
+             "deadline": time.monotonic() + timeout / 1000.0}
+
+    def finish(error=None):
+        state["error"] = error
+        state["done"] = True
+        timer.stop()
+        if loop.isRunning():
+            loop.quit()
+
+    def belongs(dialog):
+        parent = dialog.parentWidget()
+        if parent is None:
+            return app.activeModalWidget() is dialog
+        while parent is not None:
+            if parent is owner:
+                return True
+            parent = parent.parentWidget()
+        return False
+
+    def poll():
+        if state["done"]:
+            return
+        try:
+            if state["clicked"]:
+                dialog = state["dialog"]
+                try:
+                    visible = dialog.isVisible()
+                except RuntimeError:
+                    visible = False
+                if not visible:
+                    finish()
+                elif time.monotonic() >= state["deadline"]:
+                    finish(RuntimeError("Confirm Dialog: button clicked but dialog remains open; handle manually"))
+                return
+
+            dialogs = matching_windows()
+            if len(dialogs) > 1:
+                finish(RuntimeError("Confirm Dialog: multiple matching windows; handle manually"))
+                return
+            if dialogs:
+                dialog = dialogs[0]
+                if not belongs(dialog):
+                    finish(RuntimeError("Confirm Dialog: matching window is not owned by the trigger; handle manually"))
+                    return
+                if app.activeModalWidget() not in (None, dialog, owner):
+                    finish(RuntimeError("Confirm Dialog: another modal is active; handle manually"))
+                    return
+                buttons = [b for b in dialog.findChildren(QtWidgets.QAbstractButton)
+                           if b.isVisible() and b.text() == confirm_button]
+                if len(buttons) > 1:
+                    finish(RuntimeError("Confirm Dialog: multiple matching buttons; handle manually"))
+                    return
+                if len(buttons) == 1 and buttons[0].isEnabled():
+                    # Set the guard before clicking: the callback may itself
+                    # enter a nested Qt event loop.
+                    state["dialog"] = dialog
+                    state["clicked"] = True
+                    state["deadline"] = time.monotonic() + timeout / 1000.0
+                    buttons[0].click()
+                    if not state["done"]:
+                        poll()
+                    return
+                if time.monotonic() >= state["deadline"]:
+                    finish(RuntimeError("Confirm Dialog: named button is missing or disabled; handle manually"))
+                return
+
+            modal = app.activeModalWidget()
+            if modal is not None and modal is not owner:
+                finish(RuntimeError("Confirm Dialog: unexpected modal {!r}; handle manually".format(
+                    modal.windowTitle())))
+                return
+            # Do not time out while the original synchronous callback is
+            # executing without a popup. The grace period starts on return.
+            if state["trigger_returned"] and time.monotonic() >= state["deadline"]:
+                finish()
+        except (RuntimeError, TypeError, ValueError, AttributeError) as exc:
+            finish(exc)
+
+    try:
+        timer.timeout.connect(poll)
+        timer.start()
+        widget.click()
+        state["trigger_returned"] = True
+        if not state["clicked"]:
+            state["deadline"] = time.monotonic() + timeout / 1000.0
+        if not state["done"]:
+            poll()
+        if not state["done"]:
+            if hasattr(loop, "exec"):
+                loop.exec()
+            else:
+                loop.exec_()
+        if state["error"] is not None:
+            raise state["error"]
+        return True
+    finally:
+        timer.stop()
+
+
 def interact(window_title, target_type, target_show="", previous_type="", previous_show="",
-             action="Read", value=None, target_name=""):
+             action="Read", value=None, target_name="", optional=False,
+             confirm_window="", confirm_button="", confirm_timeout_ms=1500):
     """Find exactly one widget and perform an action.
 
     Supported: Read, Click, Fill (legacy), Check, Uncheck, Select, Set Value, Browse File.
     Check/Uncheck are idempotent; Click toggles checkboxes.
     Qt widgets must be accessed from Maya's main UI thread.
     """
-    widget = locate(window_title, target_type, target_show, previous_type, previous_show,
-                    target_name=target_name)
     action = str(action).strip().casefold().replace("_", " ")
+    if confirm_window or confirm_button:
+        if action != "click" or not (confirm_window and confirm_button):
+            raise ValueError("Confirm Dialog requires Click and both window/button names")
+    widget = locate(window_title, target_type, target_show, previous_type, previous_show,
+                    target_name=target_name, optional=optional)
+    if widget is None:
+        return None
+    if confirm_window:
+        return click_with_confirmation(widget, confirm_window, confirm_button, confirm_timeout_ms)
 
     if isinstance(widget, (QtWidgets.QTabBar, QtWidgets.QTabWidget)):
         if action in ("click", "select"):
@@ -371,6 +518,8 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
     if action == "click":
         if not isinstance(widget, QtWidgets.QAbstractButton):
             raise TypeError("Click requires an AbstractButton")
+        if not widget.isVisible() or not widget.isEnabled():
+            raise RuntimeError("Click button is hidden or disabled")
         widget.click()
         return True
 
