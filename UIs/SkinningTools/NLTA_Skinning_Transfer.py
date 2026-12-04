@@ -120,20 +120,24 @@ def CreateUI(*arr):
             skin_cache = {}
             influence_cache = {}
             plans = []
+            target_lock_states = {}
+            target_set = set(target_joints)
             for i, target_vertex in enumerate(target_vertices):
                 source_vertex = source_vertices[0] if len(source_vertices) == 1 else source_vertices[i]
                 source_skin = get_skin(source_vertex, skin_cache)
                 target_skin = get_skin(target_vertex, skin_cache)
                 source_influences = set(get_influences(source_skin, influence_cache))
                 target_influences = get_influences(target_skin, influence_cache)
-                target_set = set(target_joints)
 
                 if any(j not in source_influences for j in source_joints):
                     raise ValueError("Source joint missing from skinCluster: {}".format(source_skin))
                 if any(j not in target_influences for j in target_joints):
                     raise ValueError("Target joint missing from skinCluster: {}".format(target_skin))
-                if any(is_locked(j) for j in target_joints):
-                    raise ValueError("Unlock Hold Weights on the target joints before transfer.")
+                # Hold Weights is an influence attribute, shared across skinClusters.
+                # Snapshot each target-skin influence once, before editing anything.
+                for joint in target_influences:
+                    if joint not in target_lock_states:
+                        target_lock_states[joint] = is_locked(joint)
 
                 source_weights = [read_weight(source_skin, source_vertex, j)
                                   for j in source_joints]
@@ -147,12 +151,9 @@ def CreateUI(*arr):
                                  for j in other_joints}
 
                 if mode == "REPLACE":
-                    for joint, weight in other_weights.items():
-                        if weight > epsilon and is_locked(joint):
-                            raise ValueError("Locked joint {} has nonzero weight on {}".format(
-                                joint, target_vertex))
+                    # REPLACE must be able to clear even previously held influences.
                     available = 1.0
-                    final_other = {}
+                    final_other = dict.fromkeys(other_joints, 0.0)
                 else:
                     other_sum = sum(other_weights.values())
                     if other_sum > 1.0 + epsilon:
@@ -183,10 +184,31 @@ def CreateUI(*arr):
             cmds.warning("Skin Transfer: {}".format(error))
             return
 
+        # PRESERVE holds every non-target influence. REPLACE unlocks all
+        # destination influences temporarily so zeroRemainingInfluences can clear them.
+        lock_plan = {
+            joint: (mode != "REPLACE" and joint not in target_set)
+            for joint in target_lock_states
+        }
+        if not cmds.undoInfo(query=True, state=True):
+            cmds.warning("Skin Transfer: Enable Maya Undo before transfer.")
+            set_status("Transfer cancelled - Maya Undo is disabled.")
+            return
+
         began_write = False
         error = None
+        changed_locks = []
         cmds.undoInfo(openChunk=True, chunkName="Skin Weight Transfer By Order")
         try:
+            for joint, desired in lock_plan.items():
+                if target_lock_states[joint] != desired:
+                    plug = joint + ".liw"
+                    cmds.setAttr(plug, desired)
+                    changed_locks.append(joint)
+                    began_write = True
+                    if is_locked(joint) != desired:
+                        raise RuntimeError("Could not change Hold Weights on {}".format(joint))
+
             for skin, vertex, pairs, other_expected in plans:
                 began_write = True
                 cmds.skinPercent(
@@ -206,7 +228,20 @@ def CreateUI(*arr):
         except Exception as exc:
             error = exc
         finally:
-            cmds.undoInfo(closeChunk=True)
+            try:
+                # Restore even when skinPercent or verification fails.
+                for joint in reversed(changed_locks):
+                    try:
+                        cmds.setAttr(joint + ".liw", target_lock_states[joint])
+                        if is_locked(joint) != target_lock_states[joint]:
+                            raise RuntimeError("Hold Weights state did not restore")
+                    except Exception as restore_error:
+                        if error is None:
+                            error = restore_error
+                        cmds.warning("Skin Transfer: Could not restore Hold Weights on {}: {}".format(
+                            joint, restore_error))
+            finally:
+                cmds.undoInfo(closeChunk=True)
 
         if error is not None:
             if began_write:
