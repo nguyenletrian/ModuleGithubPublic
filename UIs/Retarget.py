@@ -3189,6 +3189,20 @@ def _animation_folder_key(path):
     return os.path.normcase(os.path.abspath(os.path.expanduser(path))) if path else ""
 
 
+def _reset_fbx_import(*_):
+    """Reset Maya's FBX import preset on demand, without loading a scene."""
+    def work():
+        if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
+            cmds.loadPlugin("fbxmaya", quiet=True)
+        mel.eval("FBXResetImport;")
+        mel.eval('FBXImportMode -v "add";')
+        mode = str(mel.eval("FBXImportMode -q;")).strip().lower()
+        if mode != "add":
+            raise RuntimeError("FBX Import Mode did not reset to Add: " + mode)
+        _status("FBX Import Settings reset; File Content=Add.")
+    return _run_exclusive(work)
+
+
 def _build_general_form(parent):
     """Create scene-level fields above the scrollable module list."""
     section = QtWidgets.QGroupBox("General Settings")
@@ -3257,6 +3271,13 @@ def _build_general_form(parent):
             layout.addLayout(line)
             UIs["general_fields"][key] = field
         section_layout.addWidget(group)
+    reset_import = QtWidgets.QPushButton("Reset FBX Import")
+    reset_import.setObjectName("RetargetResetFBXImport")
+    reset_import.setToolTip(
+        "Reset Maya's FBX import settings to defaults and set File Content to Add. "
+        "Does not load assets or change Retarget JSON.")
+    reset_import.clicked.connect(_reset_fbx_import)
+    section_layout.addWidget(reset_import)
     parent.addWidget(section)
     _set_general_form()
     return section
