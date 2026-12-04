@@ -1736,6 +1736,20 @@ class RetargetCard(QtWidgets.QFrame):
         self.group_namespace.textChanged.connect(_queue_save)
         self.group_load_mode.currentIndexChanged.connect(_queue_save)
         self.group_files.itemChanged.connect(self._group_count_changed)
+        layout.addLayout(_manual_asset_buttons(
+            self._manual_load_animation, "RetargetManualAnimation_" + self.identifier + "_"))
+
+    def _manual_load_animation(self, prefer_reference):
+        def work():
+            path = self.group_path.text().strip()
+            if self.group_mode.currentText() == "Folder":
+                item = self.group_files.currentItem()
+                if item is None:
+                    raise ValueError("Select one animation filename in the list to load.")
+                path = item.toolTip()
+            return _manual_load_asset(path, self.group_namespace.text(),
+                                      prefer_reference)
+        return _run_exclusive(work)
 
     def _group_mode_changed(self, *args):
         self.group_path.clear()
@@ -3189,6 +3203,44 @@ def _animation_folder_key(path):
     return os.path.normcase(os.path.abspath(os.path.expanduser(path))) if path else ""
 
 
+def _manual_load_asset(path, namespace, prefer_reference):
+    """Load one configured asset into the current scene, outside Batch."""
+    path = str(path or "").strip()
+    if not path:
+        raise ValueError("Choose an asset file first.")
+    namespace = str(namespace or "").strip() or rt.filename_namespace(path, "")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", namespace):
+        raise ValueError("Invalid Retarget namespace: " + namespace)
+    if namespace == rt.CLIP_NS:
+        raise ValueError("Namespace reserved for clips: " + namespace)
+    rt.load_asset(path, namespace, prefer_reference=prefer_reference)
+    _status("{} complete: {} | {}".format(
+        "Reference" if prefer_reference else "Import", namespace, path))
+
+
+def _manual_load_general(path_key, namespace_key, prefer_reference):
+    def work():
+        fields = UIs["general_fields"]
+        return _manual_load_asset(fields[path_key].text(),
+                                  fields[namespace_key].text(),
+                                  prefer_reference)
+    return _run_exclusive(work)
+
+
+def _manual_asset_buttons(callback, object_prefix):
+    row = QtWidgets.QHBoxLayout()
+    for label, as_reference in (("Import", False), ("Reference", True)):
+        button = QtWidgets.QPushButton(label)
+        button.setObjectName(object_prefix + label)
+        button.setToolTip(
+            label + " the selected file into its configured namespace in the "
+            "current scene. Does not run Retarget or change Load As.")
+        button.clicked.connect(
+            lambda checked=False, ref=as_reference: callback(ref))
+        row.addWidget(button, 1)
+    return row
+
+
 def _reset_fbx_import(*_):
     """Reset Maya's FBX import preset on demand, without loading a scene."""
     def work():
@@ -3264,6 +3316,12 @@ def _build_general_form(parent):
                 line.addWidget(button)
             layout.addLayout(line)
             UIs["general_fields"][key] = field
+        if title in ("New Rig", "Reference Pose"):
+            prefix = "new" if title == "New Rig" else "reference_pose"
+            layout.addLayout(_manual_asset_buttons(
+                lambda ref, p=prefix: _manual_load_general(
+                    p + "_path", p + "_namespace", ref),
+                "RetargetManual" + title.replace(" ", "")))
         section_layout.addWidget(group)
     reset_import = QtWidgets.QPushButton("Reset FBX Import")
     reset_import.setObjectName("RetargetResetFBXImport")
