@@ -154,11 +154,15 @@ def load_asset(path, namespace, prefer_reference=True):
     if ext == ".fbx":
         if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
             cmds.loadPlugin("fbxmaya", quiet=True)
-        # FBX Merge/Update-animation may update existing nodes instead of
-        # creating new transforms in the requested namespace.
+        # Reset the entire FBX import preset before every FBX asset load.
+        # Manual imports can leave settings that suppress skeleton creation.
+        # NLTA always loads isolated assets; JSON still controls the namespace
+        # and whether the asset is imported or referenced.
         previous_mode = str(mel.eval("FBXImportMode -q;")).strip().lower()
-        mel.eval('FBXImportMode -v "add";')
         try:
+            mel.eval("FBXResetImport;")
+            mel.eval('FBXImportMode -v "add";')
+            print("[NLTA Retarget] FBX import settings reset; File Content=Add", flush=True)
             options = {"reference": True} if prefer_reference else {"i": True}
             new_nodes = _load_file(
                 path, namespace, type="FBX",
