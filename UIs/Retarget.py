@@ -3192,7 +3192,7 @@ def _animation_folder_key(path):
 def _reset_fbx_import(*_):
     """Reset Maya's FBX import preset on demand, without loading a scene."""
     def work():
-        rt.reset_fbx_import()
+        rt.reset_fbx_import(quiet=True)
         _status("FBX Import Settings reset; File Content=Add.")
     return _run_exclusive(work)
 
