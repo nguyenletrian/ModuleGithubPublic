@@ -53,6 +53,7 @@ STEP_FILES = (
     ("PoleVector", "Retarget_PoleVector.py"),
     ("Connect", "Retarget_Connect.py"),
     ("Animation", "Retarget_Animation.py"),
+    ("Import", "Retarget_Import.py"),
     ("MoveToFrame", "Retarget_MoveToFrame.py"),
     ("AddKey", "Retarget_AddKey.py"),
     ("Constraint", "Retarget_Constraint.py"),
@@ -112,7 +113,7 @@ def _new_step(kind, order):
 
 def _default_steps():
     steps = [_new_step(kind, (index + 1) * 10)
-             for index, (kind, _) in enumerate(STEP_FILES) if kind not in ("Note", "Group")]
+             for index, (kind, _) in enumerate(STEP_FILES) if kind not in ("Note", "Group", "Import")]
     # Optional modules require an object/file or a later Bake stage.
     for step in steps:
         if step["kind"] in ("ScaleFromObjectDistance", "Bake", "MoveToFrame", "AddKey", "CleanAnimation", "Clean", "PythonFile", "Transform",
