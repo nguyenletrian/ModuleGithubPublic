@@ -144,6 +144,27 @@ def _load_file(path, namespace, **options):
     return nodes
 
 
+def reset_fbx_import(quiet=False):
+    """Reset FBX import defaults and select Add for independent assets."""
+    if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
+        cmds.loadPlugin("fbxmaya", quiet=True)
+    mel.eval("FBXResetImport;")
+    mel.eval('FBXImportMode -v "add";')
+    mode = str(mel.eval("FBXImportMode -q;")).strip().lower()
+    if mode != "add":
+        raise RuntimeError("FBX Import Mode did not reset to Add: " + mode)
+    if quiet:
+        # Avoid FBX Warning Manager MEL dialog errors during scripted imports.
+        # Keep Generate Log Data enabled (the reset preset default).
+        try:
+            mel.eval("FBXProperty Import|AdvOptGrp|UI|ShowWarningsManager -v false;")
+        except RuntimeError as exc:
+            print("[NLTA Retarget] Warning Manager setting unavailable: " + str(exc),
+                  flush=True)
+    print("[NLTA Retarget] FBX import settings reset; File Content=Add", flush=True)
+    return mode
+
+
 def load_asset(path, namespace, prefer_reference=True):
     path = ensure_file(path)
     namespace = namespace.strip(":")
@@ -160,9 +181,7 @@ def load_asset(path, namespace, prefer_reference=True):
         # and whether the asset is imported or referenced.
         previous_mode = str(mel.eval("FBXImportMode -q;")).strip().lower()
         try:
-            mel.eval("FBXResetImport;")
-            mel.eval('FBXImportMode -v "add";')
-            print("[NLTA Retarget] FBX import settings reset; File Content=Add", flush=True)
+            reset_fbx_import(quiet=True)
             options = {"reference": True} if prefer_reference else {"i": True}
             new_nodes = _load_file(
                 path, namespace, type="FBX",
