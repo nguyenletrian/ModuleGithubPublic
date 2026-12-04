@@ -1,3 +1,4 @@
+import re
 import maya.cmds as cmds
 
 def CreateUI(*arr):
