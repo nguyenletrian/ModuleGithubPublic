@@ -3192,13 +3192,7 @@ def _animation_folder_key(path):
 def _reset_fbx_import(*_):
     """Reset Maya's FBX import preset on demand, without loading a scene."""
     def work():
-        if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
-            cmds.loadPlugin("fbxmaya", quiet=True)
-        mel.eval("FBXResetImport;")
-        mel.eval('FBXImportMode -v "add";')
-        mode = str(mel.eval("FBXImportMode -q;")).strip().lower()
-        if mode != "add":
-            raise RuntimeError("FBX Import Mode did not reset to Add: " + mode)
+        rt.reset_fbx_import()
         _status("FBX Import Settings reset; File Content=Add.")
     return _run_exclusive(work)
 
