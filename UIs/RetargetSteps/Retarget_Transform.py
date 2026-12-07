@@ -101,13 +101,13 @@ def _mirror_name(name):
 def Run(settings, context):
     changes = {}
     objects = []
+    skipped = []
     for index, item in enumerate(NormalizeSettings(settings)["items"], 1):
         name = item["object"]
         offsets = item["offsets"]
         if not name:
-            if not any(delta for values in offsets.values() for delta in values):
-                continue
-            raise ValueError("Extra Transform Item {}: pick an object.".format(index))
+            skipped.append(index)
+            continue
         namespace = _namespace(item["source"], context)
         node = rt.resolve(namespace, name)
         nodes = [node]
@@ -137,4 +137,5 @@ def Run(settings, context):
 
     for plug, value in changes.items():
         cmds.setAttr(plug, value)
-    return {"items": len(objects), "objects": objects, "changed": len(changes)}
+    return {"items": len(objects), "objects": objects, "changed": len(changes),
+            "skipped_empty_items": skipped}
