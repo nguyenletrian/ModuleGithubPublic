@@ -118,7 +118,7 @@ def _resolve_pairs(settings, context):
         source = pair["from"].strip()
         target = pair["to"].strip()
         if not source or not target:
-            raise ValueError("Match Transform Pair {}: select Source and Affect.".format(index))
+            continue  # Incomplete pairs are optional placeholders.
         from_role = settings["from_role"]
         to_role = settings["to_role"]
         from_ns = _namespace(pair["from_role"] if from_role == MIXED_ROLE else from_role, context)
