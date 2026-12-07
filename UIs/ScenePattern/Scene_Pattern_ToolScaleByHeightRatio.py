@@ -36,16 +36,17 @@ def _ratio_distance(a, b):
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
 
 
-def _ratio_scale(d1, d2, h1, h2, scale2):
-    if not all(math.isfinite(v) and v > 0 for v in (d1, d2, h1, h2)):
-        raise ValueError("Distances and heights must be positive finite numbers.")
-    if not all(math.isfinite(v) and v != 0 for v in scale2):
-        raise ValueError("Root 2 scale must be finite and nonzero on all axes.")
-    factor = (d1 / d2) * (h2 / h1)
-    result = tuple(v * factor for v in scale2)
-    if not all(math.isfinite(v) and v != 0 for v in result):
+def _ratio_scale(d1, d2, h1, h2, scale1, scale2):
+    if not all(math.isfinite(v) and v > 0 for v in (d1, d2, h1, h2, scale1, scale2)):
+        raise ValueError("Distances, heights and input scales must be positive finite numbers.")
+    scaled1 = d1 * scale1
+    scaled2 = d2 * scale2
+    target = scaled1 * (h2 / h1)
+    factor = target / scaled2
+    new_scale = target / d2
+    if not all(math.isfinite(v) and v > 0 for v in (scaled1, scaled2, target, factor, new_scale)):
         raise ValueError("Calculated scale is invalid.")
-    return factor, result
+    return factor, (new_scale, new_scale, new_scale), scaled1, scaled2, target
 
 
 def _ratio_root(name):
@@ -87,12 +88,11 @@ def CalculateScale(data):
     h2 = float(data["height2"])
     s1 = float(data.get("scale1", 1.0))
     s2 = float(data.get("scale2", 1.0))
-    if not all(math.isfinite(v) and v > 0 for v in (s1, s2)):
-        raise ValueError("Current scales must be positive finite numbers.")
-    # D1 already represents the reference at its measured scale.
-    factor, result = _ratio_scale(d1, d2, h1, h2, (s2, s2, s2))
+    # Input scales are hypothetical multipliers of the stored base measurements.
+    factor, result, scaled1, scaled2, target = _ratio_scale(d1, d2, h1, h2, s1, s2)
     return {"distance1": d1, "distance2": d2, "scale1": s1, "scale2": s2,
-            "factor": factor, "result_scale": result, "target_distance": d1 * h2 / h1}
+            "scaled_distance1": scaled1, "scaled_distance2": scaled2,
+            "factor": factor, "result_scale": result, "target_distance": target}
 
 
 def ApplyScale(data):
@@ -232,7 +232,7 @@ def Load(data, listUI, *args):
         inputs[key] = cmds.floatField(parent=row, value=float(saved.get(key, 170.0 if number == 1 else 169.0)),
                                       minValue=0.001, precision=3, changeCommand=clear_result)
         row = cmds.rowLayout(parent=layout, numberOfColumns=2, adjustableColumn=2)
-        cmds.text(parent=row, label="Current Scale", width=100)
+        cmds.text(parent=row, label="Scale (Input)", width=100)
         key = "scale" + suffix
         inputs[key] = cmds.floatField(parent=row, value=float(saved.get(key, 1.0)),
                                       precision=9, changeCommand=clear_result)
@@ -244,7 +244,8 @@ def Load(data, listUI, *args):
         cmds.button(parent=row, label="Measure", width=75, command=lambda *a, n=number: measure(n))
         cmds.separator(parent=layout, height=8, style="in")
 
-    for label, key in (("Target Distance 2", "target_distance"), ("Scale Multiplier", "factor"),
+    for label, key in (("Scaled Distance 1", "scaled_distance1"), ("Scaled Distance 2", "scaled_distance2"),
+                       ("Target Distance 2", "target_distance"), ("Scale Multiplier", "factor"),
                        ("Result Scale XYZ", "result_scale")):
         row = cmds.rowLayout(parent=layout, numberOfColumns=2, adjustableColumn=2)
         cmds.text(parent=row, label=label, width=125, align="left")
@@ -254,6 +255,6 @@ def Load(data, listUI, *args):
     cmds.button(parent=row, label="Save", command=save, width=70)
     cmds.button(parent=row, label="Run", command=run, width=70)
     cmds.button(parent=row, label="Export Py", command=export, width=90)
-    cmds.text(parent=layout, label="Measure saves distance, height and scale to JSON.", align="left")
+    cmds.text(parent=layout, label="Measure base distances at scale 1; input scales are virtual.", align="left")
     cmds.text(parent=layout, label="Calculate uses saved numbers; no scene objects required.", align="left")
     cmds.text(parent=layout, label="Run applies absolute scale to Root 2 only.", align="left")
