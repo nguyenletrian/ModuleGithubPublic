@@ -52,7 +52,6 @@ STEP_FILES = (
     ("CreateJoint", "Retarget_CreateJoint.py"),
     ("PoleVector", "Retarget_PoleVector.py"),
     ("Connect", "Retarget_Connect.py"),
-    ("Animation", "Retarget_Animation.py"),
     ("Import", "Retarget_Import.py"),
     ("RefMatchToAnim", "Retarget_RefMatchToAnim.py"),
     ("MoveToFrame", "Retarget_MoveToFrame.py"),
@@ -66,7 +65,8 @@ STEP_FILES = (
     ("Save", "Retarget_Save.py"),
     ("Group", "Retarget_Group.py"),
 )
-STEP_MAP = dict(STEP_FILES, Rotate="Retarget_Rotate.py", Note="Retarget_Note.py")
+STEP_MAP = dict(STEP_FILES, Rotate="Retarget_Rotate.py", Note="Retarget_Note.py",
+                Animation="Retarget_Animation.py")
 # This identifier is accepted only while migrating older saved JSONs.
 LEGACY_STEP_MAP = dict(STEP_MAP, Reference="Retarget_Reference.py")
 
@@ -439,12 +439,17 @@ def _validate_entries(records):
         if key in ids:
             raise ValueError("Duplicate Retarget step ID: " + key)
         ids.add(key)
-        kind = item["kind"]
+        old_kind = item["kind"]
+        kind = "Import" if old_kind == "Animation" else old_kind
         defaults = _module(kind).DefaultSetting()
         settings = item.get("data", {})
         if not isinstance(settings, dict):
             raise ValueError("Invalid settings for step " + kind)
         defaults.update(settings)
+        if kind == "Import":
+            defaults = _module(kind).NormalizeSettings(settings if old_kind == "Import" else {})
+        if kind == "Group":
+            defaults.pop("old_animations_load_mode", None)
         if kind in ("Transform", "PoleVector", "CopyAttribute", "CreateJoint"):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "Constraint":
@@ -468,6 +473,8 @@ def _validate_entries(records):
                     "REF" if (_STATE.get("general") or {}).get(
                         "reference_pose_path") else "Anim")
         label = str(item.get("name") or _module(kind).LABEL)
+        if kind == "Import" and label in ("Import", "Animation", "Load Animation"):
+            label = "Import Animation"
         if kind == "Scale" and label in ("Scale", "Set Scale", "Match Scale"):
             label = "Scale From Objects Height"
         if kind == "Transform" and label == "Transform":
@@ -527,7 +534,7 @@ def _legacy_v2_profile(profile):
     by_kind["Mapping"]["data"].update({
         "pairs": values.get("pairs", []),
         "match_world_bind": bool(values.get("match_world_bind", False))})
-    by_kind["Animation"]["data"]["animation"] = values.get("animation", "")
+    steps.insert(0, _new_step("Import", 0))
     by_kind["Script"]["data"]["code"] = values.get("post_script", "")
     by_kind["Save"]["data"].update({
         "keep_sources": bool(values.get("keep_sources", False))})
@@ -972,7 +979,14 @@ def _run_card(identifier):
         if owner is not None and context.get("animation_group_id") != owner["id"]:
             context.pop("animation_path", None)
             context.pop("animation_path_override", None)
+            context.pop("imported_animation_path", None)
             context["animation_loaded"] = False
+        if owner is not None and item["kind"] == "Import":
+            card = UIs.get("cards", {}).get(owner["id"])
+            if card is not None and card.group_mode.currentText() == "Folder":
+                selected = card.group_files.currentItem()
+                if selected is not None and selected.checkState() == QtCore.Qt.Checked:
+                    context["animation_path_override"] = selected.toolTip()
         _general_context(general, context)
         if owner is not None:
             context["animation_group_id"] = owner["id"]
@@ -1701,11 +1715,6 @@ class RetargetCard(QtWidgets.QFrame):
         self.group_namespace = QtWidgets.QLineEdit(data["old_animations_namespace"])
         self.group_namespace.setPlaceholderText("Auto: each filename")
         row.addWidget(self.group_namespace, 1)
-        row.addWidget(QtWidgets.QLabel("Load As"))
-        self.group_load_mode = QtWidgets.QComboBox()
-        self.group_load_mode.addItems(["Import", "Reference"])
-        self.group_load_mode.setCurrentText(data["old_animations_load_mode"])
-        row.addWidget(self.group_load_mode)
         layout.addLayout(row)
 
         self.group_file_panel = QtWidgets.QWidget()
@@ -1736,22 +1745,7 @@ class RetargetCard(QtWidgets.QFrame):
         self.group_path.textChanged.connect(self._group_path_changed)
         self.group_mode.currentIndexChanged.connect(self._group_mode_changed)
         self.group_namespace.textChanged.connect(_queue_save)
-        self.group_load_mode.currentIndexChanged.connect(_queue_save)
         self.group_files.itemChanged.connect(self._group_count_changed)
-        layout.addLayout(_manual_asset_buttons(
-            self._manual_load_animation, "RetargetManualAnimation_" + self.identifier + "_"))
-
-    def _manual_load_animation(self, prefer_reference):
-        def work():
-            path = self.group_path.text().strip()
-            if self.group_mode.currentText() == "Folder":
-                item = self.group_files.currentItem()
-                if item is None:
-                    raise ValueError("Select one animation filename in the list to load.")
-                path = item.toolTip()
-            return _manual_load_asset(path, self.group_namespace.text(),
-                                      prefer_reference, animation=True)
-        return _run_exclusive(work)
 
     def _group_mode_changed(self, *args):
         self.group_path.clear()
@@ -1823,7 +1817,6 @@ class RetargetCard(QtWidgets.QFrame):
         return {"old_animations_path": self.group_path.text().strip(),
                 "old_animations_mode": self.group_mode.currentText(),
                 "old_animations_namespace": self.group_namespace.text().strip(),
-                "old_animations_load_mode": self.group_load_mode.currentText(),
                 "old_animations_excluded": self._group_exclusions()
                     if self.group_mode.currentText() == "Folder" else []}
 
@@ -3145,6 +3138,9 @@ class RetargetCard(QtWidgets.QFrame):
             values[key] = value
         if self.kind == "Group":
             values.update(self._group_source_settings())
+            values.pop("old_animations_load_mode", None)
+        elif self.kind == "Import":
+            values = _module("Import").NormalizeSettings(values)
         if self.kind == "Bake":
             values = _module("Bake").NormalizeSettings(values)
         elif self.kind in ("SetValue", "Transform", "PoleVector", "CreateJoint"):
@@ -3771,16 +3767,10 @@ def _validate_sequence(batch, records=None, clip=None):
         if kind in ("Scale", "Rotate") and (
                 "Mapping" in seen or "Animation" in seen):
             raise ValueError(kind + " must run before Mapping / Animation.")
-        if (kind == "Animation"
-                and any(step["kind"] == "Mapping" for step in steps)
-                and "Mapping" not in seen):
-            raise ValueError("Animation must appear after Mapping when "
-                             "Mapping is enabled.")
         if "Save" in seen:
             raise ValueError("Save Retarget must be the last enabled step.")
         seen.add(kind)
-    # The main runner owns rig/pose/animation imports, so it can run even
-    # without any enabled cards. Save is purely an optional final module.
+    # The runner loads rig/pose; animation import is an explicit module.
     return steps
 
 
@@ -3804,7 +3794,7 @@ def _run_step(item, context):
         clip = context.get("animation_path_override") or context.get("animation_path")
         if not clip and context.get("old_animations_mode") == "File":
             clip = context.get("old_animations_path")
-        if not clip and item["kind"] == "Animation":
+        if not clip and item["kind"] in ("Import", "Animation"):
             clips = rt.selected_animation_files(context.get("old_animations_path") or "",
                                                 context.get("old_animations_excluded", []))
             if not clips:
@@ -3899,10 +3889,10 @@ def _process_clip(general, clip, steps):
     context = _general_context(
         general, {"batch": True, "animation_path_override": clip,
                   "pre_bake": True})
-    # Do not import the clip again inside the Animation step.
-    _status("Loading assets: " + str(clip))
-    _import_assets_with_fbx_mode(general, clip, context)
-    _status("Assets loaded: " + str(clip))
+    _status("Loading rig and REF: " + str(clip))
+    _load_setup_assets(general, context)
+    context.update(animation_path=clip,
+                   source_namespace_animation=context["reference_namespaces"]["old_animations"])
 
     # Alignment stages need a unique top-level controller in the new rig.
     if any(item["kind"] == "Rotate" or
@@ -4066,10 +4056,8 @@ def _run_animation_group(group, children, general, context, clips, keep_last=Fal
                          animation_loaded=False, references_loaded=True)
             local.pop("output_path", None)
             local.pop("baked", None)
+            local.pop("imported_animation_path", None)
             _status("{} | Clip {}/{}: {}".format(group["name"], index + 1, len(clips), clip))
-            rt.load_animation_asset(clip, local["source_namespace_animation"],
-                                    prefer_reference=settings["old_animations_load_mode"] == "Reference")
-            local["animation_loaded"] = True
             _prepare_target_root(plan, local)
             for child in plan:
                 _run_step(child, local)
