@@ -2278,6 +2278,27 @@ class RetargetCard(QtWidgets.QFrame):
         parent.setContentsMargins(4, 3, 4, 3)
         parent.setSpacing(3)
         fields = {"frame": frame}
+        if saved_matrix:
+            root_line = QtWidgets.QHBoxLayout()
+            root_line.setSpacing(4)
+            root_role = QtWidgets.QComboBox()
+            root_role.addItems(["Rig", "Anim", "REF"])
+            root_role.setCurrentText(data["root_role"])
+            root_role.currentIndexChanged.connect(_queue_save)
+            root_field = QtWidgets.QLineEdit(data["root"])
+            root_field.setMinimumWidth(0)
+            root_field.setPlaceholderText("Reference Root (optional)")
+            root_field.setToolTip("Pick the reference root before Pick Matrix. Leave empty for world space.")
+            root_field.textChanged.connect(_queue_save)
+            root_pick = QtWidgets.QPushButton("Pick Root")
+            root_pick.clicked.connect(lambda checked=False: _safe(
+                lambda: _pick_pair_object(root_field, root_role)))
+            root_line.addWidget(root_role)
+            root_line.addWidget(root_field, 1)
+            root_line.addWidget(root_pick)
+            parent.addLayout(root_line)
+            fields.update(root_role=root_role, root=root_field,
+                          matrix_space=data["matrix_space"])
         matrix_row = QtWidgets.QHBoxLayout()
         matrix_row.setSpacing(4)
         matrix_field = QtWidgets.QLineEdit()
@@ -2287,13 +2308,34 @@ class RetargetCard(QtWidgets.QFrame):
         def show_matrix(values):
             text = json.dumps(values, separators=(",", ":")) if values else ""
             matrix_field.setText(text)
-            matrix_field.setToolTip(text or "Select an object and Pick Matrix")
+            if saved_matrix:
+                space = fields["matrix_space"]
+                label = "Root Relative Matrix" if space == "root" else "World Matrix"
+                matrix_field.setPlaceholderText(label)
+                matrix_field.setToolTip(label + ("\n" + text if text else "\nSelect an object and Pick Matrix"))
+            else:
+                matrix_field.setToolTip(text or "Select an object and Pick Matrix")
         show_matrix(data["matrix"])
         def pick_matrix():
             selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
             if len(selected) != 1 or cmds.nodeType(selected[0]) not in ("transform", "joint"):
                 raise ValueError("Select exactly one Maya transform or joint.")
-            show_matrix(cmds.xform(selected[0], query=True, worldSpace=True, matrix=True))
+            if saved_matrix:
+                root_name = root_field.text().strip()
+                root_node = None
+                if root_name:
+                    owner = _get_step(self.identifier).get("group_id")
+                    general = _general_from_form(owner)
+                    namespace = _constraint_role_namespace(root_role.currentText(), general)
+                    if not namespace:
+                        raise ValueError("Reference Root namespace is unavailable.")
+                    root_node = rt.resolve(namespace, root_name)
+                values = _module("MatchSavedMatrix").CaptureMatrix(selected[0], root_node)
+                fields["matrix_space"] = "root" if root_node else "world"
+                show_matrix(values)
+                _queue_save()
+            else:
+                show_matrix(cmds.xform(selected[0], query=True, worldSpace=True, matrix=True))
         matrix_field.textChanged.connect(_queue_save)
         matrix_pick = QtWidgets.QPushButton("Pick Matrix")
         matrix_pick.clicked.connect(lambda checked=False: _safe(pick_matrix))
@@ -2337,7 +2379,7 @@ class RetargetCard(QtWidgets.QFrame):
                 options.addWidget(check)
                 fields[key] = check
             mirror = QtWidgets.QCheckBox("Mirror")
-            mirror.setToolTip("Mirror the saved world matrix across YZ and swap L/R Affect names")
+            mirror.setToolTip("Mirror across YZ in saved matrix space; swap L/R Affect and sided Root names")
             mirror.setChecked(data["mirror"])
             mirror.toggled.connect(_queue_save)
             options.addWidget(mirror)
@@ -3100,6 +3142,9 @@ class RetargetCard(QtWidgets.QFrame):
                 value = self._pairs()
             elif kind == "saved_matrix_items":
                 value = [{"matrix": json.loads(row["matrix"].text()) if row["matrix"].text() else [],
+                          "matrix_space": row["matrix_space"],
+                          "root_role": row["root_role"].currentText(),
+                          "root": row["root"].text().strip(),
                           "target_role": row["parent_role"].currentText(),
                           "target": row["parent"].text().strip(),
                           "position": row["position"].isChecked(),
