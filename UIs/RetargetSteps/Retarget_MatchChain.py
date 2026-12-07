@@ -1,6 +1,7 @@
 """Rotate-plane IK pose match to the last control, with control-chain pole guidance."""
 import itertools
 import math
+import re
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
 import NLTA_RetargetV2 as rt
@@ -23,7 +24,8 @@ def NormalizeSettings(settings):
     data = dict(settings or {})
     pairs = [PairData(p) for p in data.get("pairs", [{}, {}, {}])]
     result = {"from_role": data.get("from_role") or "Rig",
-              "to_role": data.get("to_role") or "REF", "pairs": pairs}
+              "to_role": data.get("to_role") or "REF",
+              "mirror": bool(data.get("mirror", False)), "pairs": pairs}
     for key in ("from_role", "to_role"):
         if result[key] not in ROLES:
             raise ValueError("Match rotate IK: choose a common namespace for each column.")
@@ -37,7 +39,8 @@ def DefaultSetting():
 
 
 def Fields():
-    return [("Chain (root to end)", "pairs", "match_rotate_pairs")]
+    return [("Mirror", "mirror", "bool"),
+            ("Chain (root to end)", "pairs", "match_rotate_pairs")]
 
 
 def _namespace(role, context):
@@ -206,6 +209,25 @@ def _solve(root, goal, controls, initial, lengths, control_axes, joint_axes):
     return points, normal, reference_normal, control_defined
 
 
+def _mirror_name(name):
+    """Swap explicit side tokens without changing unrelated letters."""
+    swaps = {"L": "R", "R": "L", "l": "r", "r": "l",
+             "Left": "Right", "Right": "Left",
+             "left": "right", "right": "left",
+             "LEFT": "RIGHT", "RIGHT": "LEFT"}
+    patterns = (
+        r"(?<=FBXASC032)[LR](?=FBXASC032)",
+        r"(?<![A-Za-z0-9])(?:Left|Right|left|right|LEFT|RIGHT|L|R|l|r)(?![A-Za-z0-9])",
+        r"^(?:Left|Right)(?=[A-Z0-9])",
+        r"(?:Left|Right)$",
+    )
+    for pattern in patterns:
+        mirrored, count = re.subn(pattern, lambda match: swaps[match.group()], name)
+        if count:
+            return mirrored
+    return name
+
+
 def Run(settings, context):
     data = NormalizeSettings(settings)
     pairs = []
@@ -219,6 +241,40 @@ def Run(settings, context):
                       rt.resolve(_namespace(data["to_role"], context), target)))
     if not pairs:
         return {"matched": 0}
+    chains = [pairs]
+    if data["mirror"]:
+        opposite = [(_mirror_name(rt.leaf(src)), _mirror_name(rt.leaf(dst)))
+                    for src, dst in pairs]
+        changed = [(a != rt.leaf(src), b != rt.leaf(dst))
+                   for (a, b), (src, dst) in zip(opposite, pairs)]
+        if any(a or b for a, b in changed):
+            if not all(a and b for a, b in changed):
+                raise ValueError("Match rotate IK: Mirror requires side names on every control and joint.")
+            from_ns = _namespace(data["from_role"], context)
+            to_ns = _namespace(data["to_role"], context)
+            chains.append([(rt.resolve(from_ns, a), rt.resolve(to_ns, b))
+                           for a, b in opposite])
+    used = set()
+    for chain in chains:
+        _validate_chain(chain)
+        targets = {dst for _, dst in chain}
+        if targets & used:
+            raise ValueError("Match rotate IK: mirrored chain overlaps the original joints.")
+        used.update(targets)
+    results = [_run_chain(chain) for chain in chains]
+    if context.get("pairs") and context.get("bind"):
+        context["bind"] = rt.capture_bind(context["pairs"], context["source_namespace"], context["target_namespace"])
+    if len(results) == 1:
+        return results[0]
+    return {"matched": sum(item["matched"] for item in results),
+            "mirror": True, "chains": results,
+            "end_distance": max(item["end_distance"] for item in results),
+            "max_length_error": max(item["max_length_error"] for item in results),
+            "max_plane_error": max(item["max_plane_error"] for item in results),
+            "rotation_only": True}
+
+
+def _validate_chain(pairs):
     if len(pairs) < 2:
         raise ValueError("Match rotate IK: add at least two pairs in root-to-end order.")
     controls, joints = zip(*pairs)
@@ -232,6 +288,11 @@ def Run(settings, context):
         for axis in "XYZ":
             if not cmds.getAttr(joint + ".rotate" + axis, settable=True):
                 raise ValueError("Match rotate IK rotation is not settable: " + joint)
+
+
+
+def _run_chain(pairs):
+    controls, joints = zip(*pairs)
     # Capture source and initial target goals before any scene changes.
     positions = [_position(node) for node in controls]
     initial = [_position(node) for node in joints]
@@ -285,8 +346,6 @@ def Run(settings, context):
     plane_angle = math.degrees(math.acos(min(1.0, max(0.0, abs(normal * reference_normal)))))
     if error > tolerance:
         cmds.warning("Match rotate IK: end residual {:.6g} (reach or solver tolerance).".format(error))
-    if context.get("pairs") and context.get("bind"):
-        context["bind"] = rt.capture_bind(context["pairs"], context["source_namespace"], context["target_namespace"])
     return {"matched": len(joints), "end_control": controls[-1],
             "end_joint": joints[-1], "end_distance": error,
             "solver_end_distance": (solved[-1] - goal).length(),
