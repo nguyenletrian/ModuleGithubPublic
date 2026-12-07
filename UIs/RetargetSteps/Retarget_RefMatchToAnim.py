@@ -1,6 +1,5 @@
 """Copy Anim TRS keys to REF joints and their DAG ancestors, not mesh-only transforms."""
 import math
-from bisect import bisect_left
 
 import maya.cmds as cmds
 import NLTA_RetargetV2 as rt
@@ -57,28 +56,12 @@ def _same_keys(a, b):
                     for x, y in zip(a[1], b[1])))
 
 
-def _merge_plan(source_keys, existing_keys):
-    """Keep existing REF keys; copy contiguous runs of unoccupied source times."""
-    existing_times = existing_keys[0]
-    expected = list(zip(*existing_keys))
-    runs = []
-    current = []
-    collisions = 0
-    for time, value in zip(*source_keys):
-        i = bisect_left(existing_times, time)
-        nearby = existing_times[max(0, i - 1):i + 1]
-        if any(abs(t - time) <= _TOL for t in nearby):
-            if current:
-                runs.append((current[0], current[-1]))
-                current = []
-            collisions += 1
-            continue
-        current.append(time)
-        expected.append((time, value))
-    if current:
-        runs.append((current[0], current[-1]))
-    expected.sort(key=lambda pair: pair[0])
-    return runs, (tuple(t for t, _ in expected), tuple(v for _, v in expected)), collisions
+def _replace_plan(source_keys, existing_keys, clip_start, clip_end):
+    """Replace the clip interval; preserve REF key times and values outside it."""
+    outside = [(t, v) for t, v in zip(*existing_keys)
+               if t < clip_start or t > clip_end]
+    expected = sorted(outside + list(zip(*source_keys)), key=lambda pair: pair[0])
+    return (tuple(t for t, _ in expected), tuple(v for _, v in expected)), len(outside)
 
 
 def Run(settings, context):
@@ -158,31 +141,36 @@ def Run(settings, context):
     if not plan:
         raise RuntimeError("Ref match to Anim: no matching keyed channels.")
 
-    copied_nodes, frames = set(), []
-    preserved_keys, collisions, copied_channels = 0, 0, 0
+    copied_nodes = set()
+    clip_start = min(keys[0][0] for _, _, keys in plan)
+    clip_end = max(keys[0][-1] for _, _, keys in plan)
+    preserved_keys, replaced_keys, copied_keys, copied_channels = 0, 0, 0, 0
     cmds.undoInfo(openChunk=True, chunkName="Ref match to Anim")
     try:
         for src_plug, dst_plug, keys in plan:
             src, attr = src_plug.rsplit(".", 1)
             dst = dst_plug.rsplit(".", 1)[0]
             existing = _keys(dst_plug)
-            runs, expected, overlaps = _merge_plan(keys, existing)
-            preserved_keys += len(existing[0])
-            collisions += overlaps
-            for first, last in runs:
-                if not cmds.copyKey(src, attribute=attr, animation="objects",
-                                    time=(first, last), option="keys"):
-                    raise RuntimeError("Copy failed: " + src_plug)
-                # Explicit placement prevents pasting relative to currentTime.
-                if not cmds.pasteKey(dst, attribute=attr, animation="objects",
-                                     time=(first,), option="merge", connect=False):
-                    raise RuntimeError("Paste failed: " + dst_plug)
+            expected, kept = _replace_plan(keys, existing, clip_start, clip_end)
+            first, last = keys[0][0], keys[0][-1]
+            if not cmds.copyKey(src, attribute=attr, animation="objects",
+                                time=(first, last), option="keys"):
+                raise RuntimeError("Copy failed: " + src_plug)
+            # Clear only old keys within the imported clip, without changing
+            # the clipboard or shifting any keys outside the interval.
+            if len(existing[0]) > kept:
+                cmds.cutKey(dst, attribute=attr, animation="objects",
+                            time=(clip_start, clip_end), option="keys", clear=True)
+            if not cmds.pasteKey(dst, attribute=attr, animation="objects",
+                                 time=(first,), option="merge", connect=False):
+                raise RuntimeError("Paste failed: " + dst_plug)
             if not _same_keys(_keys(dst_plug), expected):
-                raise RuntimeError("Merged key verification failed: " + dst_plug)
-            if runs:
-                copied_nodes.add(dst)
-                copied_channels += 1
-            frames.extend(keys[0])
+                raise RuntimeError("Replaced clip key verification failed: " + dst_plug)
+            preserved_keys += kept
+            replaced_keys += len(existing[0]) - kept
+            copied_keys += len(keys[0])
+            copied_nodes.add(dst)
+            copied_channels += 1
         if _key_state(source_all) != source_all_keys:
             raise RuntimeError("Source animation changed unexpectedly.")
     finally:
@@ -190,7 +178,8 @@ def Run(settings, context):
 
     result = {"from": source_ns, "to": target_ns,
               "source_channels": len(source_keys), "copied_channels": copied_channels,
-              "preserved_ref_keys": preserved_keys, "skipped_overlapping_keys": collisions,
+              "preserved_ref_keys": preserved_keys, "replaced_ref_keys": replaced_keys,
+              "copied_keys": copied_keys,
               "copied_transforms": len(copied_nodes), "source_preserved": True,
               "missing_channels": len(missing),
               "source_skeleton_transforms": len(source),
@@ -198,5 +187,5 @@ def Run(settings, context):
               "ignored_source_transforms": len(source_all) - len(source),
               "ignored_target_transforms": len(target_all) - len(target),
               "ignored_non_skeleton_channels": ignored_channels,
-              "frame_range": [min(frames), max(frames)]}
+              "frame_range": [clip_start, clip_end]}
     return result
