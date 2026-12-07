@@ -1,4 +1,4 @@
-"""Match existing transforms to captured world matrices; no live source is required."""
+"""Match captured world or root-relative matrices with independent P/R/S flags."""
 import math
 import re
 import maya.cmds as cmds
@@ -10,6 +10,9 @@ LABEL = "Match Saved Matrix"
 
 def ItemData(data):
     return {"matrix": list(data.get("matrix") or []),
+            "matrix_space": str(data.get("matrix_space") or "world"),
+            "root_role": data.get("root_role") or data.get("target_role") or "Rig",
+            "root": str(data.get("root") or "").strip(),
             "target_role": data.get("target_role") or "Rig",
             "target": str(data.get("target") or ""),
             "position": bool(data.get("position", True)),
@@ -49,6 +52,30 @@ def _namespace(role, context):
     if not ns:
         raise ValueError("Namespace is not available: " + str(role))
     return str(ns).strip(":")
+
+
+def _world_matrix(node):
+    return om.MMatrix(cmds.xform(node, query=True, worldSpace=True, matrix=True))
+
+
+def _root_matrix(node):
+    if cmds.nodeType(node) not in ("transform", "joint"):
+        raise ValueError("Match Saved Matrix: Reference Root must be a transform or joint.")
+    matrix = _world_matrix(node)
+    if abs(matrix.det4x4()) <= 1e-12:
+        raise ValueError("Match Saved Matrix: Reference Root matrix is singular: " + node)
+    return matrix
+
+
+def CaptureMatrix(node, root=None):
+    matrix = _world_matrix(node)
+    if root:
+        matrix = matrix * _root_matrix(root).inverse()
+    return list(matrix)
+
+
+def _goal_matrix(matrix, root):
+    return list(om.MMatrix(matrix) * _root_matrix(root)) if root else list(matrix)
 
 
 def mirrorName(name):
@@ -147,6 +174,7 @@ def _matched(errors):
 def Run(settings, context):
     planned = []
     used = set()
+    roots = set()
     skipped = 0
     for index, item in enumerate(NormalizeSettings(settings)["items"], 1):
         matrix = item["matrix"]
@@ -158,14 +186,36 @@ def Run(settings, context):
             raise ValueError("Match Saved Matrix Item {}: invalid world matrix.".format(index))
         namespace = _namespace(item["target_role"], context)
         target = rt.resolve(namespace, name)
-        candidates = [(target, matrix)]
+        space = item["matrix_space"]
+        root_name = item["root"]
+        root = None
+        root_ns = None
+        if space not in ("world", "root"):
+            raise ValueError("Match Saved Matrix Item {}: invalid matrix space.".format(index))
+        if space == "world" and root_name:
+            raise ValueError("Match Saved Matrix Item {}: Pick Matrix again after setting Reference Root.".format(index))
+        if space == "root":
+            if not root_name:
+                raise ValueError("Match Saved Matrix Item {}: root-relative matrix needs Reference Root.".format(index))
+            root_ns = _namespace(item["root_role"], context)
+            root = rt.resolve(root_ns, root_name)
+        candidates = [(target, matrix, root)]
         if item["mirror"]:
             original = rt.leaf(target)
             opposite = mirrorName(original)
             if opposite == original:
                 raise ValueError("Match Saved Matrix Mirror: Affect needs a side token: " + original)
-            candidates.append((rt.resolve(namespace, opposite), mirrorMatrix(matrix)))
-        for node, values in candidates:
+            opposite_root = root
+            if root:
+                root_leaf = rt.leaf(root)
+                mirrored_root_name = mirrorName(root_leaf)
+                if mirrored_root_name != root_leaf:
+                    opposite_root = rt.resolve(root_ns, mirrored_root_name)
+            candidates.append((rt.resolve(namespace, opposite), mirrorMatrix(matrix), opposite_root))
+        for node, stored, reference_root in candidates:
+            if reference_root:
+                roots.add(reference_root)
+            values = _goal_matrix(stored, reference_root)
             if cmds.nodeType(node) not in ("transform", "joint"):
                 raise ValueError("Match Saved Matrix: Affect must be a transform or joint: " + node)
             if node in used:
@@ -182,11 +232,18 @@ def Run(settings, context):
                 raise ValueError("Match Saved Matrix: zero-length scale axis: " + node)
             planned.append({
                 "target": node,
+                "matrix_space": space,
+                "reference_root": reference_root,
                 "position": tuple(values[12:15]) if item["position"] else None,
                 "rotate": (om.MTransformationMatrix(om.MMatrix(values)).rotation(asQuaternion=True)
                            if item["rotate"] else None),
                 "scale": desired_scale,
             })
+
+    # A reference frame must stay fixed throughout this module.
+    for root in roots:
+        if any(root == target or root.startswith(target + "|") for target in used):
+            raise ValueError("Match Saved Matrix: Reference Root cannot be affected by this module: " + root)
 
     # Apply selected channels only. Never assign a full world matrix,
     # which can overwrite unselected scale and shear.
@@ -218,6 +275,8 @@ def Run(settings, context):
         print("[Match Saved Matrix] {} | P {:.6g} | R {:.4f} deg | S {:.6g}".format(
             target, *errors))
         results.append({"target": target, "matched": matched,
+                        "matrix_space": goal["matrix_space"],
+                        "reference_root": goal["reference_root"],
                         "position_error": errors[0], "rotation_error_degrees": errors[1],
                         "scale_error": errors[2]})
     if planned and context.get("pairs") and context.get("bind"):
