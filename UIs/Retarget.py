@@ -4136,8 +4136,22 @@ def _run_retarget(*args):
             return []
         if save_enabled and not general.get("output_folder"):
             raise ValueError("Set Output Folder when Save Retarget is enabled.")
-        # Save requires an animation context and must live in a looping Group.
+        # Validate explicit animation imports before touching the Maya scene.
         for item, children, clips in stages:
+            for step in children if children is not None else [item]:
+                if step["kind"] != "Import" or not step.get("enabled"):
+                    continue
+                path = str((step.get("data") or {}).get("path") or "").strip()
+                if path:
+                    rt.ensure_file(path)
+                elif clips is None:
+                    location = ("Group " + item["name"] if children is not None
+                                else "Root (outside any Group)")
+                    raise ValueError(
+                        "{} [{}] is at {} with an empty Animation File. "
+                        "Move it into a Group with an animation source, or choose a file, "
+                        "then click Save. No scene assets have been loaded."
+                        .format(step["name"], step["id"][:8], location))
             if clips is None and (item["kind"] == "Save" or
                     any(child["kind"] == "Save" for child in children or [])):
                 raise ValueError("Move Save Retarget inside a Group with an animation source.")
