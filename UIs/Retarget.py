@@ -39,6 +39,7 @@ UIs = {}
 _STATE = {"steps": [], "path": "", "context": {}, "general": {},
           "expanded": {}, "selected_id": None}
 STEP_FILES = (
+    ("RenameFBX", "Retarget_RenameFBX.py"),
     ("Scale", "Retarget_Scale.py"),
     ("ScaleFromObjectDistance", "Retarget_ScaleFromObjectDistance.py"),
     ("MatchTransform", "Retarget_MatchTransform.py"),
@@ -119,7 +120,7 @@ def _default_steps():
              for index, (kind, _) in enumerate(STEP_FILES) if kind not in ("Note", "Group", "Import", "RefMatchToAnim")]
     # Optional modules require an object/file or a later Bake stage.
     for step in steps:
-        if step["kind"] in ("ScaleFromObjectDistance", "Bake", "MoveToFrame", "AddKey", "CleanAnimation", "Clean", "PythonFile", "Transform",
+        if step["kind"] in ("RenameFBX", "ScaleFromObjectDistance", "Bake", "MoveToFrame", "AddKey", "CleanAnimation", "Clean", "PythonFile", "Transform",
                             "OffsetPosition", "SetValue", "CopyAttribute", "MatchTransform", "MatchRotatePair", "MatchRotate", "MatchChain", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint"):
             step["enabled"] = False
     return steps
