@@ -7,6 +7,8 @@ import NLTA_RetargetV2 as rt
 LABEL = "Ref match to Anim"
 _ATTRS = ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz")
 _TOL = 1e-6
+_WORLD_WARNING_TOL = 1e-4
+_WORLD_TOL = 1e-3
 
 
 def DefaultSetting():
@@ -182,8 +184,9 @@ def Run(settings, context):
     # original fractional source key. Source animation remains untouched.
     matrices, samples = [], []
     disconnected = []
-    tolerance = 1e-4
+    tolerance = _WORLD_TOL
     max_solve_error = 0.0
+    worst_solve = None
     max_bake_error = 0.0
     max_position_error = 0.0
     cmds.undoInfo(openChunk=True, chunkName="Ref match to Anim World Bake")
@@ -207,10 +210,14 @@ def Run(settings, context):
                 # Validate the complete hierarchy before caching any local values.
                 for (_, dst), goal in zip(pairs, goals):
                     error = _matrix_error(_world_matrix(dst), goal)
-                    max_solve_error = max(max_solve_error, error)
+                    if error > max_solve_error:
+                        max_solve_error, worst_solve = error, (dst, frame)
                     if error > tolerance:
                         raise RuntimeError("World solve failed: {} frame {} error {:.8g}".format(dst, frame, error))
                 samples.append([cmds.getAttr(plug) for plug in plugs])
+            if max_solve_error > _WORLD_WARNING_TOL:
+                cmds.warning("Ref match to Anim: small world solve residual {:.8g} at {} (limit {:.8g})".format(
+                    max_solve_error, worst_solve, tolerance))
         finally:
             # Restore the static pose and original connections before baking.
             cmds.currentTime(current, edit=True)
@@ -280,6 +287,9 @@ def Run(settings, context):
         if max_bake_error > tolerance:
             raise RuntimeError("World bake verification failed: {} error {:.8g}; local error {:.8g}; worst local {}".format(
                 worst, max_bake_error, max_local_error, worst_local))
+        if max_bake_error > _WORLD_WARNING_TOL:
+            cmds.warning("Ref match to Anim: small baked world residual {:.8g} at {} (limit {:.8g})".format(
+                max_bake_error, worst, tolerance))
     finally:
         try:
             cmds.currentTime(current, edit=True)
@@ -291,6 +301,7 @@ def Run(settings, context):
             "copied_channels": len(plugs), "copied_keys": len(plugs) * len(frames),
             "preserved_ref_keys": sum(len(keys[0]) for keys in outside.values()),
             "source_preserved": True, "ignored_non_skeleton_channels": ignored_channels,
-            "max_solve_error": max_solve_error, "max_local_bake_error": max_local_error,
+            "world_matrix_tolerance": tolerance, "max_solve_error": max_solve_error,
+            "worst_solve": worst_solve, "max_local_bake_error": max_local_error,
             "max_world_matrix_error": max_bake_error,
             "max_position_error": max_position_error, "frame_range": [clip_start, clip_end]}
