@@ -1110,8 +1110,9 @@ def _constraint_duplicate_groups(cards, general, mirror_name):
     return {key: members for key, members in groups.items() if len(members) > 1}
 
 
-def _pick_channel_attribute(attribute_field, object_field):
-    """Pick an attribute without changing the Sub Item's object."""
+def _pick_channel_attribute(attribute_field, object_field, value_field=None,
+                            role=None, group_id=None):
+    """Pick an attribute; optionally capture its evaluated value for Set Value."""
     selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
     if len(selected) != 1:
         raise ValueError("Select one object and one Channel Box attribute.")
@@ -1129,6 +1130,28 @@ def _pick_channel_attribute(attribute_field, object_field):
         raise ValueError("Pick the Sub Item object first.")
     if rt.leaf(node) != rt.leaf(object_field.text().strip()):
         raise ValueError("Select the Sub Item object to pick its attribute.")
+    if value_field is not None:
+        if role is not None:
+            namespace = _constraint_role_namespace(role.currentText(), _general_from_form(group_id))
+            selected_namespace = node.split("|")[-1].rpartition(":")[0].lstrip(":")
+            if selected_namespace != namespace:
+                raise ValueError("Select the Sub Item object in its chosen namespace.")
+        plug = "{}.{}".format(node, attribute)
+        kind = cmds.getAttr(plug, type=True)
+        current = cmds.getAttr(plug)
+        if kind in ("double3", "float3", "long3", "short3"):
+            if isinstance(current, (list, tuple)) and len(current) == 1:
+                current = current[0]
+            value = ", ".join(str(component) for component in current)
+        elif kind == "bool":
+            value = "1" if current else "0"
+        elif kind == "string":
+            value = current if current is not None else ""
+        else:
+            value = str(current)
+        # Confirm the captured text can be used by Set Value before changing UI.
+        _module("SetValue")._attribute_value(kind, value, plug)
+        value_field.setText(value)
     attribute_field.setText(attribute)
 
 
@@ -2956,10 +2979,11 @@ class RetargetCard(QtWidgets.QFrame):
         attribute.textChanged.connect(_queue_save)
         pick = QtWidgets.QPushButton("Pick")
         pick.setFixedWidth(44)
-        pick.setToolTip("Pick one attribute from the Sub Item object's Channel Box")
-        pick.clicked.connect(lambda checked=False: _safe(
-            lambda: _pick_channel_attribute(attribute, row["object"])))
+        pick.setToolTip("Pick a Channel Box attribute and capture its current value")
         value = QtWidgets.QLineEdit(str(data.get("value", "0")))
+        pick.clicked.connect(lambda checked=False: _safe(
+            lambda: _pick_channel_attribute(attribute, row["object"], value,
+                                            row["source"], _get_step(self.identifier).get("group_id"))))
         value.setMinimumWidth(75)
         value.setPlaceholderText("Value / X, Y, Z")
         value.setToolTip("For translate, rotate or scale, enter three values: X, Y, Z")
