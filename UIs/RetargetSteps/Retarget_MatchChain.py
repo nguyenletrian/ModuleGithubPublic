@@ -1,11 +1,11 @@
-"""Match each joint to its control and aim its child toward the next control in the original plane."""
+"""Rotate-plane IK pose match to the last control, with control-chain pole guidance."""
 import itertools
 import math
 import maya.cmds as cmds
 import maya.api.OpenMaya as om
 import NLTA_RetargetV2 as rt
 
-LABEL = "Match Chain"
+LABEL = "Match rotate IK"
 ROLES = ("Rig", "Anim", "REF")
 MIXED_ROLE = "Mixed (legacy)"
 _EPS = 1e-8
@@ -26,7 +26,7 @@ def NormalizeSettings(settings):
               "to_role": data.get("to_role") or "REF", "pairs": pairs}
     for key in ("from_role", "to_role"):
         if result[key] not in ROLES:
-            raise ValueError("Match Chain: choose a common namespace for each column.")
+            raise ValueError("Match rotate IK: choose a common namespace for each column.")
         for pair in pairs:
             pair[key] = result[key]
     return result
@@ -110,49 +110,100 @@ def _project(vector, normal):
     return vector - normal * (vector * normal)
 
 
-def _chain_plane(points, root_axes, lengths):
-    root = points[0]
-    offsets = [p - root for p in points[1:]]
-    candidates = [a ^ b for i, a in enumerate(offsets) for b in offsets[i + 1:]]
-    normal = max(candidates, key=lambda v: v.length()) if candidates else om.MVector()
-    size = sum(lengths)
-    tolerance = max(_TOL, size * 1e-7)
-    if normal.length() <= max(_EPS, size * size * 1e-10):
-        # Straight chains have no unique plane; use the root's own axes.
-        axis = offsets[0].normal()
-        normal = max((_project(om.MVector(*v), axis) for v in root_axes),
+def _plane_normal(points, axes):
+    offsets = [p - points[0] for p in points[1:]]
+    crosses = [a ^ b for i, a in enumerate(offsets) for b in offsets[i + 1:]]
+    normal = max(crosses, key=lambda v: v.length()) if crosses else om.MVector()
+    if normal.length() > _EPS:
+        return normal.normal(), True
+    axis = max(offsets, key=lambda v: v.length()).normal()
+    normal = max((_project(om.MVector(*v), axis) for v in axes),
+                 key=lambda v: v.length())
+    return normal.normal(), False
+
+
+def _solve(root, goal, controls, initial, lengths, control_axes, joint_axes):
+    """Analytic rotate-plane IK for two bones; planar FABRIK for longer chains."""
+    total = sum(lengths)
+    lower = max(0.0, 2.0 * max(lengths) - total)
+    delta = goal - root
+    distance = delta.length()
+    fallback = _unit(initial[-1] - root, initial[1] - root)
+    axis = _unit(delta, fallback)
+    control_normal, control_defined = _plane_normal(controls, control_axes)
+    original_normal, _ = _plane_normal(initial, joint_axes)
+    reference_normal = control_normal if control_defined else original_normal
+    # Nearest feasible plane: contains the root-to-goal axis.
+    normal = _project(reference_normal, axis)
+    if normal.length() <= _EPS:
+        normal = _project(original_normal, axis)
+    if normal.length() <= _EPS:
+        normal = max((_project(om.MVector(*v), axis) for v in joint_axes),
                      key=lambda v: v.length())
-        mode = "straight_chain_root_axis"
-    else:
-        mode = "original_joint_plane"
     normal = normal.normal()
-    if max(abs(v * normal) for v in offsets) > tolerance:
-        raise ValueError("Match Chain: original joints are not coplanar; no single plane to preserve.")
-    return normal, mode, tolerance
-
-
-def _planar_angle(a, b, normal):
-    a, b = _project(a, normal), _project(b, normal)
-    if min(a.length(), b.length()) <= _EPS:
-        return 0.0
-    a, b = a.normal(), b.normal()
-    return math.atan2(normal * (a ^ b), max(-1.0, min(1.0, a * b)))
-
-
-def _rotate_basis(basis, normal, angle):
-    rotation = om.MQuaternion(angle, normal)
-    return [tuple(om.MVector(*axis).rotateBy(rotation)) for axis in basis]
-
-
-def _best_planar_angle(original, desired, normal):
-    # Best-fit final control orientation, restricted to rotation about
-    # the original plane normal. No out-of-plane twist.
-    cosine = sine = 0.0
-    for a, b in zip(original, desired):
-        a, b = _project(om.MVector(*a), normal), _project(om.MVector(*b), normal)
-        cosine += a * b
-        sine += normal * (a ^ b)
-    return math.atan2(sine, cosine)
+    side = normal ^ axis
+    control_axis = _unit(controls[-1] - controls[0], axis)
+    bend = om.MVector()
+    for p in controls[1:-1]:
+        candidate = _project(p - controls[0], control_axis)
+        if candidate.length() > bend.length():
+            bend = candidate
+    sign = bend * side
+    if abs(sign) <= _EPS:
+        sign = max((p - root for p in initial[1:-1]),
+                   key=lambda v: abs(v * side), default=om.MVector()) * side
+    if sign < 0.0:
+        side = -side
+    reach = max(lower, min(total, distance))
+    end = root + axis * reach
+    if len(lengths) == 1:
+        return [root, end], normal, reference_normal, control_defined
+    if len(lengths) == 2:
+        a, b = lengths
+        if reach <= _EPS:
+            middle = root + side * a
+        else:
+            along = (a*a - b*b + reach*reach) / (2.0 * reach)
+            height = math.sqrt(max(0.0, a*a - along*along))
+            middle = root + axis * along + side * height
+        return [root, middle, end], normal, reference_normal, control_defined
+    if reach >= total - _EPS:
+        points = [root]
+        for length in lengths:
+            points.append(points[-1] + axis * length)
+        return points, normal, reference_normal, control_defined
+    if lower > _EPS and reach <= lower + _EPS:
+        longest = max(range(len(lengths)), key=lambda i: lengths[i])
+        points = [root]
+        for i, length in enumerate(lengths):
+            points.append(points[-1] + axis * length * (1 if i == longest else -1))
+        return points, normal, reference_normal, control_defined
+    # Seed the redundant chain with the control chain's shape.
+    source_side = control_normal ^ control_axis
+    source_span = (controls[-1] - controls[0]).length()
+    lateral_sign = 1.0 if bend * source_side >= 0.0 else -1.0
+    points = [root]
+    count = len(lengths)
+    for i, p in enumerate(controls[1:-1], 1):
+        offset = p - controls[0]
+        fraction = (offset * control_axis / source_span
+                    if source_span > _EPS else i / count)
+        lateral = offset * source_side * lateral_sign
+        if bend.length() <= _EPS:
+            lateral = 0.1 * total * math.sin(math.pi * i / count)
+        points.append(root + axis * (reach * fraction) + side * lateral)
+    points.append(end)
+    tol = max(_TOL, total * 1e-8)
+    for _ in range(512):
+        points[-1] = end
+        for i in range(count - 1, -1, -1):
+            points[i] = points[i+1] + _unit(points[i] - points[i+1], -axis) * lengths[i]
+        points[0] = root
+        for i, length in enumerate(lengths):
+            points[i+1] = points[i] + _unit(points[i+1] - points[i], axis) * length
+        if (points[-1] - end).length() <= tol:
+            break
+    return points, normal, reference_normal, control_defined
 
 
 def Run(settings, context):
@@ -163,99 +214,86 @@ def Run(settings, context):
         if not source and not target:
             continue
         if not source or not target:
-            raise ValueError("Match Chain: complete both columns or leave the row empty.")
+            raise ValueError("Match rotate IK: complete both columns or leave the row empty.")
         pairs.append((rt.resolve(_namespace(data["from_role"], context), source),
                       rt.resolve(_namespace(data["to_role"], context), target)))
     if not pairs:
         return {"matched": 0}
     if len(pairs) < 2:
-        raise ValueError("Match Chain: add at least two pairs in root-to-end order.")
+        raise ValueError("Match rotate IK: add at least two pairs in root-to-end order.")
     controls, joints = zip(*pairs)
     if len(set(controls)) != len(controls) or len(set(joints)) != len(joints) or set(controls) & set(joints):
-        raise ValueError("Match Chain: repeated or overlapping chain objects.")
+        raise ValueError("Match rotate IK: repeated or overlapping chain objects.")
     for i, joint in enumerate(joints):
         if cmds.nodeType(joint) != "joint":
-            raise ValueError("Match Chain Affect must be a joint: " + joint)
+            raise ValueError("Match rotate IK Affect must be a joint: " + joint)
         if i and not joint.startswith(joints[i - 1] + "|"):
-            raise ValueError("Match Chain Affect must follow one hierarchy, root to end.")
+            raise ValueError("Match rotate IK Affect must follow one hierarchy, root to end.")
         for axis in "XYZ":
             if not cmds.getAttr(joint + ".rotate" + axis, settable=True):
-                raise ValueError("Match Chain rotation is not settable: " + joint)
+                raise ValueError("Match rotate IK rotation is not settable: " + joint)
     # Capture source and initial target goals before any scene changes.
     positions = [_position(node) for node in controls]
     initial = [_position(node) for node in joints]
     lengths = [(b - a).length() for a, b in zip(initial, initial[1:])]
     if min(lengths) <= _EPS:
-        raise ValueError("Match Chain: coincident consecutive joints.")
+        raise ValueError("Match rotate IK: coincident consecutive joints.")
     original_bases = [_world_axes(joint) for joint in joints]
-    normal, plane_mode, plane_tol = _chain_plane(initial, original_bases[0], lengths)
-    bases = [_axis_mapping(_world_axes(src), basis)[2]
-             for (src, _), basis in zip(pairs, original_bases)]
+    control_bases = [_world_axes(control) for control in controls]
+    bases = [_axis_mapping(src, dst)[2]
+             for src, dst in zip(control_bases, original_bases)]
     root, goal = initial[0], positions[-1]
-    projected_goal = root + _project(goal - root, normal)
-    off_plane = abs((goal - root) * normal)
+    if max((p - positions[0]).length() for p in positions[1:]) <= _EPS:
+        raise ValueError("Match rotate IK: control chain has no measurable direction.")
+    solved, normal, reference_normal, control_defined = _solve(
+        root, goal, positions, initial, lengths, control_bases[0], original_bases[0])
+    tolerance = max(_TOL, sum(lengths) * 1e-7)
     saved = {joint: cmds.getAttr(joint + ".rotate")[0] for joint in joints}
-    corrections = []
-    closest_errors = []
     try:
         for i, joint in enumerate(joints):
-            # Match this control's mapped axes as closely as the original
-            # bend plane permits, before applying the next-pair correction.
-            angle = _best_planar_angle(original_bases[i], bases[i], normal)
-            _set_rotation(joint, _quaternion(_rotate_basis(original_bases[i], normal, angle)))
+            # Closest mapped control orientation, then minimal swing to
+            # satisfy the IK direction while keeping the reference twist.
+            _set_rotation(joint, _quaternion(bases[i]))
             if i == len(joints) - 1:
                 break
-            child = joints[i + 1]
-            pivot = _position(joint)
-            # On the fixed-length planar circle, the nearest point to the
-            # next control is in its projected radial direction. If that
-            # projection is zero, all angles tie: keep the matched rotation.
-            desired = _project(positions[i + 1] - pivot, normal)
-            actual = _position(child) - pivot
-            correction = _planar_angle(actual, desired, normal)
-            total = 0.0
-            for _ in range(4):
-                if abs(correction) <= _EPS:
-                    break
-                _set_rotation(joint, _quaternion(_rotate_basis(_world_axes(joint), normal, correction)))
-                total += correction
+            child = joints[i+1]
+            for _ in range(6):
                 actual = _position(child) - _position(joint)
-                desired = _project(positions[i + 1] - _position(joint), normal)
-                correction = _planar_angle(actual, desired, normal)
-            corrections.append(math.degrees(total))
-            offset = positions[i + 1] - _position(joint)
-            radius = _project(offset, normal).length()
-            minimum = math.hypot(radius - lengths[i], offset * normal)
-            actual_distance = (_position(child) - positions[i + 1]).length()
-            closest_errors.append(max(0.0, actual_distance - minimum))
+                desired = solved[i+1] - _position(joint)
+                if min(actual.length(), desired.length()) <= _EPS:
+                    break
+                actual, desired = actual.normal(), desired.normal()
+                if (actual - desired).length() <= _EPS:
+                    break
+                swing = actual.rotateTo(desired)
+                basis = [tuple(om.MVector(*v).rotateBy(swing)) for v in _world_axes(joint)]
+                _set_rotation(joint, _quaternion(basis))
         final = [_position(joint) for joint in joints]
         plane_error = max(abs((p - root) * normal) for p in final)
         length_error = max(abs((b - a).length() - length)
                            for a, b, length in zip(final, final[1:], lengths))
         root_error = (final[0] - root).length()
-        if max(plane_error, length_error, root_error) > plane_tol:
-            raise RuntimeError("Match Chain: plane/length/root preservation failed: {:.8g} / {:.8g} / {:.8g}".format(
-                plane_error, length_error, root_error))
+        solve_error = max((p - q).length() for p, q in zip(final, solved))
+        if max(plane_error, length_error, root_error, solve_error) > tolerance:
+            raise RuntimeError("Match rotate IK: cannot apply IK solution with rotation only: plane {:.8g}, length {:.8g}, root {:.8g}, solve {:.8g}".format(
+                plane_error, length_error, root_error, solve_error))
     except Exception:
         for joint in joints:
             cmds.setAttr(joint + ".rotate", *saved[joint], type="double3")
         raise
     error = (final[-1] - goal).length()
-    projected_error = (final[-1] - projected_goal).length()
-    if off_plane > plane_tol:
-        cmds.warning("Match Chain: goal is outside the original plane by {:.6g}; using its projection.".format(off_plane))
-    if max(closest_errors, default=0.0) > plane_tol:
-        cmds.warning("Match Chain: transform basis prevented closest-point aim; max excess distance {:.6g}.".format(max(closest_errors)))
+    plane_angle = math.degrees(math.acos(min(1.0, max(0.0, abs(normal * reference_normal)))))
+    if error > tolerance:
+        cmds.warning("Match rotate IK: end residual {:.6g} (reach or solver tolerance).".format(error))
     if context.get("pairs") and context.get("bind"):
         context["bind"] = rt.capture_bind(context["pairs"], context["source_namespace"], context["target_namespace"])
     return {"matched": len(joints), "end_control": controls[-1],
             "end_joint": joints[-1], "end_distance": error,
-            "projected_end_distance": projected_error, "goal_off_plane": off_plane,
-            "plane_mode": plane_mode, "plane_normal": tuple(normal),
-            "fit_mode": "sequential_next_control_aim",
+            "solver_end_distance": (solved[-1] - goal).length(),
+            "plane_mode": "control_plane" if control_defined else "original_joint_plane_fallback",
+            "plane_normal": tuple(normal), "plane_angle_degrees": plane_angle,
+            "fit_mode": "rotate_plane_ik",
             "pair_distances": [(p - c).length() for p, c in zip(final, positions)],
-            "direction_corrections_degrees": corrections,
-            "max_closest_point_excess": max(closest_errors, default=0.0),
             "max_plane_error": plane_error, "max_length_error": length_error,
-            "root_distance": root_error,
+            "root_distance": root_error, "max_apply_error": solve_error,
             "rotation_only": True}
