@@ -2326,6 +2326,16 @@ class RetargetCard(QtWidgets.QFrame):
         if saved_matrix:
             options = QtWidgets.QHBoxLayout()
             options.setSpacing(4)
+            for key, short, tooltip in (
+                    ("position", "P", "Match saved world position"),
+                    ("rotate", "R", "Match saved world rotation"),
+                    ("scale", "S", "Match saved world scale magnitudes; off preserves local scale")):
+                check = QtWidgets.QCheckBox(short)
+                check.setChecked(data[key])
+                check.setToolTip(tooltip)
+                check.toggled.connect(_queue_save)
+                options.addWidget(check)
+                fields[key] = check
             mirror = QtWidgets.QCheckBox("Mirror")
             mirror.setToolTip("Mirror the saved world matrix across YZ and swap L/R Affect names")
             mirror.setChecked(data["mirror"])
@@ -3092,6 +3102,9 @@ class RetargetCard(QtWidgets.QFrame):
                 value = [{"matrix": json.loads(row["matrix"].text()) if row["matrix"].text() else [],
                           "target_role": row["parent_role"].currentText(),
                           "target": row["parent"].text().strip(),
+                          "position": row["position"].isChecked(),
+                          "rotate": row["rotate"].isChecked(),
+                          "scale": row["scale"].isChecked(),
                           "mirror": row["mirror"].isChecked()} for row in widget]
             elif kind == "create_joint_items":
                 value = [{"matrix": json.loads(row["matrix"].text()) if row["matrix"].text() else [],
