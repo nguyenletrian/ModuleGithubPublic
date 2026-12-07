@@ -4097,6 +4097,18 @@ def _run_retarget(*args):
 
         stages = []
         save_enabled = False
+        # Report the saved plan, including muted cards, so a skipped animation
+        # group cannot be mistaken for a failed FBX import.
+        _status("Execution plan (saved profile):")
+        for record in records:
+            owner = next((group for group in records
+                          if group["id"] == record.get("group_id")), None)
+            location = ("Group " + owner["name"] if owner else "Root")
+            state = ("MUTED" if not record.get("enabled") else
+                     "SKIP (parent muted)" if owner and not owner.get("enabled")
+                     else "ENABLED")
+            _status("PLAN {} | {} | {} [{}]".format(
+                state, location, record["name"], record["id"][:8]))
         for item in records:
             if item.get("group_id") or not item.get("enabled") or item["kind"] == "Note":
                 continue
@@ -4118,6 +4130,10 @@ def _run_retarget(*args):
             children = [child for child in records if child.get("group_id") == item["id"]
                         and child.get("enabled")]
             clips = _group_clips(item)
+            _status("PLAN Group {} | source={} | clips={} | enabled modules={}".format(
+                item["name"], item["data"].get("old_animations_path") or "(empty)",
+                len(clips) if clips is not None else "no loop",
+                ", ".join(child["name"] for child in children) or "(none)"))
             if clips is not None:
                 if not clips:
                     _status("Skip Group {}: no checked animations".format(item["name"]))
