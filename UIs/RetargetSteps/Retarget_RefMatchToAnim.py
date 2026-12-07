@@ -1,4 +1,4 @@
-"""Copy existing Anim TRS keys to matching REF transforms, without replacing bones."""
+"""Copy Anim TRS keys to REF joints and their DAG ancestors, not mesh-only transforms."""
 import math
 
 import maya.cmds as cmds
@@ -21,6 +21,20 @@ def _keys(plug):
     times = cmds.keyframe(plug, q=True, tc=True) or []
     values = cmds.keyframe(plug, q=True, vc=True) or []
     return tuple(times), tuple(values)
+
+
+def _skeleton_nodes(nodes):
+    """Keep joints and their in-namespace transform ancestors (including root groups)."""
+    allowed = set(nodes)
+    joints = [node for node in nodes if cmds.nodeType(node) == "joint"]
+    skeleton = set(joints)
+    for joint in joints:
+        parent = joint.rpartition("|")[0]
+        while parent:
+            if parent in allowed:
+                skeleton.add(parent)
+            parent = parent.rpartition("|")[0]
+    return [node for node in nodes if node in skeleton]
 
 
 def _key_state(nodes):
@@ -50,15 +64,26 @@ def Run(settings, context):
                     or namespaces.get("reference_pose") or "").strip(":")
     if not source_ns or not target_ns or source_ns == target_ns:
         raise ValueError("Ref match to Anim: configure distinct Anim and REF namespaces.")
-    source = rt.namespace_nodes(source_ns)
-    target = rt.namespace_nodes(target_ns)
-    if not source or not target:
+    source_all = rt.namespace_nodes(source_ns)
+    target_all = rt.namespace_nodes(target_ns)
+    if not source_all or not target_all:
         raise ValueError("Ref match to Anim: load both namespaces first: {} -> {}."
                          .format(source_ns, target_ns))
-    if set(source) & set(target):
+    if set(source_all) & set(target_all):
         raise ValueError("Ref match to Anim: source and target overlap.")
 
-    source_keys = _key_state(source)
+    source = _skeleton_nodes(source_all)
+    target = _skeleton_nodes(target_all)
+    if not source or not target:
+        raise ValueError("Ref match to Anim: both namespaces must contain joints.")
+    source_all_keys = _key_state(source_all)
+    source_set = set(source)
+    source_keys = {plug: keys for plug, keys in source_all_keys.items()
+                   if plug.rsplit(".", 1)[0] in source_set}
+    ignored_channels = len(source_all_keys) - len(source_keys)
+    print("[NLTA Retarget] Ref match to Anim skeleton scope: "
+          "{} -> {} transforms; ignored {} non-skeleton keyed channels."
+          .format(len(source), len(target), ignored_channels), flush=True)
     if not source_keys:
         raise ValueError("Ref match to Anim: no TRS keys in " + source_ns
                          + ". Import the animation FBX with an animation take first.")
@@ -101,9 +126,10 @@ def Run(settings, context):
         else:
             plan.append((src_plug, dst_plug, keys))
 
-    if blocked:
-        raise RuntimeError("Ref match to Anim: blocked channels (no keys changed): "
-                           + "; ".join(blocked[:12]))
+    if blocked or missing:
+        problems = blocked + ["Missing skeleton match: " + plug for plug in missing]
+        raise RuntimeError("Ref match to Anim: blocked or missing skeleton channels "
+                           "(no keys changed): " + "; ".join(problems[:12]))
     if not plan:
         raise RuntimeError("Ref match to Anim: no matching keyed channels.")
 
@@ -122,7 +148,7 @@ def Run(settings, context):
                 raise RuntimeError("Key verification failed: " + dst_plug)
             copied_nodes.add(dst)
             frames.extend(keys[0])
-        if _key_state(source) != source_keys:
+        if _key_state(source_all) != source_all_keys:
             raise RuntimeError("Source animation changed unexpectedly.")
         cmds.playbackOptions(minTime=min(frames), maxTime=max(frames),
                              animationStartTime=min(frames), animationEndTime=max(frames))
@@ -133,8 +159,11 @@ def Run(settings, context):
     result = {"from": source_ns, "to": target_ns,
               "source_channels": len(source_keys), "copied_channels": len(plan),
               "copied_transforms": len(copied_nodes), "source_preserved": True,
-              "missing_channels": len(missing), "frame_range": [min(frames), max(frames)]}
-    if missing:
-        cmds.warning("Ref match to Anim: unmatched source channels: "
-                     + "; ".join(missing[:12]))
+              "missing_channels": len(missing),
+              "source_skeleton_transforms": len(source),
+              "target_skeleton_transforms": len(target),
+              "ignored_source_transforms": len(source_all) - len(source),
+              "ignored_target_transforms": len(target_all) - len(target),
+              "ignored_non_skeleton_channels": ignored_channels,
+              "frame_range": [min(frames), max(frames)]}
     return result
