@@ -2461,6 +2461,11 @@ class RetargetCard(QtWidgets.QFrame):
         header.addWidget(role)
         header.addWidget(field, 1)
         header.addWidget(pick)
+        mirror = QtWidgets.QCheckBox("Mirror")
+        mirror.setChecked(data.get("mirror", False))
+        mirror.setToolTip("Apply the same local XYZ offsets to the opposite-side object")
+        mirror.toggled.connect(_queue_save)
+        header.addWidget(mirror)
         header.addWidget(delete)
         content.addLayout(header)
         grid = QtWidgets.QGridLayout()
@@ -2488,7 +2493,8 @@ class RetargetCard(QtWidgets.QFrame):
                 grid.setColumnStretch(index * 3 + column, 1)
                 offsets[group].append(control)
         content.addLayout(grid)
-        row = {"frame": frame, "source": role, "object": field, "offsets": offsets}
+        row = {"frame": frame, "source": role, "object": field,
+               "offsets": offsets, "mirror": mirror}
         self.transform_rows.append(row)
         self.transform_list.addWidget(frame)
         delete.clicked.connect(lambda checked=False: self._remove_transform_item(row))
@@ -3144,6 +3150,7 @@ class RetargetCard(QtWidgets.QFrame):
                 value = [
                     {"source": row["source"].currentText(),
                      "object": row["object"].text().strip(),
+                     "mirror": row["mirror"].isChecked(),
                      "offsets": {group: [
                          _transform_number(control.text(), "{} {}".format(group, "XYZ"[index]))
                          for index, control in enumerate(controls)]
