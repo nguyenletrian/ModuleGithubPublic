@@ -1,4 +1,4 @@
-"""Copy Anim TRS keys to REF joints and their DAG ancestors, not mesh-only transforms."""
+"""Bake Anim world matrices onto REF skeleton TRS at each sampled frame."""
 import math
 
 import maya.cmds as cmds
@@ -175,9 +175,8 @@ def Run(settings, context):
     original_values = {plug: cmds.getAttr(plug) for plug in plugs}
     original_keys = {plug: _keys(plug) for plug in plugs}
     outside = {plug: _outside(keys, clip_start, clip_end) for plug, keys in original_keys.items()}
-    static = {}
-    for _, dst in pairs:
-        static.update(_pose_properties(dst))
+    properties = {dst: _pose_properties(dst) for _, dst in pairs}
+    static = {plug: value for saved in properties.values() for plug, value in saved.items()}
 
     # Cache source before touching REF. Sample every integer frame and every
     # original fractional source key. Source animation remains untouched.
@@ -202,18 +201,16 @@ def Run(settings, context):
                     disconnected.append((driver, plug))
             for frame, goals in zip(frames, matrices):
                 cmds.currentTime(frame, edit=True)
-                values = []
                 for (_, dst), goal in zip(pairs, goals):
                     cmds.xform(dst, ws=True, matrix=goal)
-                    # Only TRS is baked; preserve the original static basis.
-                    _restore_properties({p: static[p] for p in static if p.startswith(dst + ".")})
-                    actual = _world_matrix(dst)
-                    error = _matrix_error(actual, goal)
+                    _restore_properties(properties[dst])
+                # Validate the complete hierarchy before caching any local values.
+                for (_, dst), goal in zip(pairs, goals):
+                    error = _matrix_error(_world_matrix(dst), goal)
                     max_solve_error = max(max_solve_error, error)
                     if error > tolerance:
                         raise RuntimeError("World solve failed: {} frame {} error {:.8g}".format(dst, frame, error))
-                    values.extend(cmds.getAttr(dst + "." + attr) for attr in _ATTRS)
-                samples.append(values)
+                samples.append([cmds.getAttr(plug) for plug in plugs])
         finally:
             # Restore the static pose and original connections before baking.
             cmds.currentTime(current, edit=True)
@@ -227,36 +224,62 @@ def Run(settings, context):
                     if not cmds.isConnected(driver, plug):
                         cmds.connectAttr(driver, plug)
 
-        # Replace only the clip interval. Preserve pose keys outside it.
-        # Reuse the original anim curves whenever they still contain keys.
+        # Write exact solved channel values, without Euler minimization or
+        # layer-value resolution. Keep existing curves and overwrite in place.
+        # Remove only old in-range keys that are not part of the new samples.
+        frame_set = set(frames)
         for plug in plugs:
-            if len(original_keys[plug][0]) > len(outside[plug][0]):
-                cmds.cutKey(plug, animation="objects", time=(clip_start, clip_end),
-                            option="keys", clear=True)
-        for frame, values in zip(frames, samples):
-            for plug, value in zip(plugs, values):
-                # Minimize Euler wraps at newly baked samples, without
-                # filtering the user's keys outside the animation range.
+            for time in original_keys[plug][0]:
+                if clip_start <= time <= clip_end and time not in frame_set:
+                    cmds.cutKey(plug, animation="objects", time=(time, time),
+                                option="keys", clear=True)
+        for plug, values in zip(plugs, zip(*samples)):
+            for frame, value in zip(frames, values):
                 cmds.setKeyframe(plug, time=(frame,), value=value,
                                  inTangentType="linear", outTangentType="linear",
-                                 minimizeRotation=plug.rsplit(".", 1)[-1] in ("rx", "ry", "rz"))
-
-        for plug in plugs:
+                                 minimizeRotation=False, insertBlend=False)
+            # Check actual stored keys, not merely whether setKeyframe returned.
+            # Direct keyframe edits bypass the transform/rotation solve used
+            # by setKeyframe. Correct any value that did not land as requested.
+            wanted = dict(zip(frames, values))
+            actual = dict(zip(*_keys(plug)))
+            for frame, value in wanted.items():
+                if frame not in actual:
+                    raise RuntimeError("Missing baked key: {} frame {}".format(plug, frame))
+                if not math.isclose(actual[frame], value, rel_tol=0.0, abs_tol=_TOL):
+                    cmds.keyframe(plug, edit=True, absolute=True, time=(frame, frame),
+                                  valueChange=value, animation="objects")
+            actual = dict(zip(*_keys(plug)))
+            for frame, value in wanted.items():
+                if frame not in actual or not math.isclose(actual[frame], value, rel_tol=0.0, abs_tol=_TOL):
+                    raise RuntimeError("Baked key value mismatch: {} frame {} expected {:.12g} actual {}".format(
+                        plug, frame, value, actual.get(frame)))
             if not _same_keys(_outside(_keys(plug), clip_start, clip_end), outside[plug]):
                 raise RuntimeError("Outside-clip key verification failed: " + plug)
         if _key_state(source_all) != source_all_keys:
             raise RuntimeError("Source animation changed unexpectedly.")
         worst = None
-        for frame, goals in zip(frames, matrices):
-            cmds.currentTime(frame, edit=True)
+        max_local_error = 0.0
+        worst_local = None
+        for frame, goals, values in zip(frames, matrices, samples):
+            cmds.currentTime(frame, edit=True, update=True)
+            for plug, expected in zip(plugs, values):
+                actual_value = cmds.getAttr(plug)
+                local_error = abs(actual_value - expected)
+                if local_error > max_local_error:
+                    max_local_error = local_error
+                    worst_local = (plug, frame, expected, actual_value)
             for (_, dst), goal in zip(pairs, goals):
                 actual = _world_matrix(dst)
                 error = _matrix_error(actual, goal)
                 max_position_error = max(max_position_error, math.dist(actual[12:15], goal[12:15]))
                 if error > max_bake_error:
                     max_bake_error, worst = error, (dst, frame)
+        print("[NLTA Retarget] World solve max error: {:.8g}; baked local max error: {:.8g}; worst local: {}".format(
+            max_solve_error, max_local_error, worst_local), flush=True)
         if max_bake_error > tolerance:
-            raise RuntimeError("World bake verification failed: {} error {:.8g}".format(worst, max_bake_error))
+            raise RuntimeError("World bake verification failed: {} error {:.8g}; local error {:.8g}; worst local {}".format(
+                worst, max_bake_error, max_local_error, worst_local))
     finally:
         try:
             cmds.currentTime(current, edit=True)
@@ -268,5 +291,6 @@ def Run(settings, context):
             "copied_channels": len(plugs), "copied_keys": len(plugs) * len(frames),
             "preserved_ref_keys": sum(len(keys[0]) for keys in outside.values()),
             "source_preserved": True, "ignored_non_skeleton_channels": ignored_channels,
-            "max_solve_error": max_solve_error, "max_world_matrix_error": max_bake_error,
+            "max_solve_error": max_solve_error, "max_local_bake_error": max_local_error,
+            "max_world_matrix_error": max_bake_error,
             "max_position_error": max_position_error, "frame_range": [clip_start, clip_end]}
