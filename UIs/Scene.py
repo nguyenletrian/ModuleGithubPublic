@@ -125,7 +125,7 @@ patterns = {
 
     "Scene_Pattern_ToolMatchPairs":"Tool Match Pairs",
     "Scene_Pattern_ToolMeshVertex":"Tool Mesh Vertex",
-    "Scene_Pattern_ToolScaleByHeightRatio":"Scale By Height Ratio",
+    "Scene_Pattern_ToolScaleByHeightRatio":"Measure Scale By Height Ratio",
 
     "Scene_Pattern_SkinJointToNearestComponent":"Skin joint to nearest component",
 
@@ -168,6 +168,11 @@ def _upgrade_pattern_names(entries, dataFolder):
     changed = False
     for entry in entries:
         old_name = entry.get("moduleName")
+        if old_name == "Scene_Pattern_ToolScaleByHeightRatio":
+            for field in ("title", "name"):
+                if entry.get(field) == "Scale By Height Ratio":
+                    entry[field] = "Measure Scale By Height Ratio"
+                    changed = True
         rename = _PATTERN_RENAMES.get(old_name)
         if not rename:
             continue
