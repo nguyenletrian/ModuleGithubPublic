@@ -155,49 +155,91 @@ def _best_planar_angle(original, desired, normal):
     return math.atan2(sine, cosine)
 
 
-def _solve(root, goal, directions, lengths, bend, normal, initial):
-    """FABRIK, seeded by the control-chain directions rather than a straight aim."""
-    points = [om.MVector(root)]
+def _solve(root, goal, directions, lengths, normal, initial):
+    """Progressive planar fit: preserve source directions, reduce end error.
+
+    Optimize independent world segment angles, not a root-to-goal aim.
+    Distal segments are less expensive to rotate than proximal segments.
+    Soft guides distribute the end correction along the original shape.
+    """
+    count = len(lengths)
+    total = sum(lengths)
+    reference = [om.MVector(root)]
     for direction, length in zip(directions, lengths):
-        points.append(points[-1] + direction * length)
+        reference.append(reference[-1] + direction * length)
+    residual = goal - reference[-1]
+    guides = [p + residual * ((i / count) ** 2)
+              for i, p in enumerate(reference)]
+    guides[-1] = om.MVector(goal)
+    # Endpoint is the primary positional objective; early segment
+    # directions have greater regularization, avoiding a straight aim.
+    weights = [0.0] + [1.0 + 3.0 * (i / count) ** 2
+                       for i in range(1, count)] + [64.0]
+    stiffness = [8.0 * (1.0 - i / max(1, count - 1)) ** 2 + 0.5
+                 for i in range(count)]
     axis = _unit(goal - root, directions[0])
-    distance = (goal - root).length()
-    if distance >= sum(lengths) - _EPS:
+    original_side = normal * ((initial[1] - root) ^ (initial[-1] - root))
+    def points_for(dirs):
         points = [om.MVector(root)]
-        for length in lengths:
-            points.append(points[-1] + axis * length)
+        for direction, length in zip(dirs, lengths):
+            points.append(points[-1] + direction * length)
         return points
-    # Two segments: analytic in-plane solution, keeping the original bend side.
-    if len(lengths) == 2:
-        a, b = lengths
-        d = max(abs(a - b), min(a + b, distance))
-        original_axis = _unit(initial[-1] - root, directions[0])
-        original_side = normal ^ original_axis
-        side = normal ^ axis
-        if (initial[1] - root) * original_side < 0.0:
-            side = -side
-        if d <= _EPS:
-            return [om.MVector(root), root + side * a, om.MVector(root)]
-        along = (a * a - b * b + d * d) / (2.0 * d)
-        height = math.sqrt(max(0.0, a * a - along * along))
-        return [om.MVector(root), root + axis * along + side * height, root + axis * d]
-    # A perfectly straight seed can stall when the goal is nearer.
-    if len(lengths) > 1 and all((direction ^ axis).length() < _EPS for direction in directions):
-        side = normal ^ axis
-        if bend * side < 0.0:
-            side = -side
-        for i in range(1, len(points) - 1):
-            points[i] += side * (0.1 * sum(lengths) * math.sin(math.pi * i / len(lengths)))
-    for _ in range(128):
-        points[-1] = om.MVector(goal)
-        for i in range(len(lengths) - 1, -1, -1):
-            points[i] = points[i + 1] + _unit(points[i] - points[i + 1], -directions[i]) * lengths[i]
-        points[0] = om.MVector(root)
-        for i, length in enumerate(lengths):
-            points[i + 1] = points[i] + _unit(points[i + 1] - points[i], directions[i]) * length
-        if (points[-1] - goal).length() <= _TOL:
-            break
-    return points
+
+    def valid(points):
+        if count != 2 or abs(original_side) <= _EPS:
+            return True
+        side = normal * ((points[1] - root) ^ (points[-1] - root))
+        return original_side * side >= -_EPS
+
+    def cost(dirs, points):
+        position = sum(w * (p - g).length() ** 2
+                       for w, p, g in zip(weights, points, guides))
+        rotation = sum(k * length ** 2 * (d - ref).length() ** 2
+                       for k, length, d, ref in zip(stiffness, lengths, dirs, directions))
+        return position + rotation
+
+    # A second seed from the original chain helps retain the original
+    # bend side even when the control directions are initially straight.
+    seeds = [list(directions),
+             [(b - a).normal() for a, b in zip(initial, initial[1:])]]
+    best = None
+    for seed in seeds:
+        dirs = seed[:]
+        points = points_for(dirs)
+        if not valid(points):
+            continue
+        score = cost(dirs, points)
+        for _ in range(192):
+            improvement = 0.0
+            # Distal first; solve each segment against all remaining
+            # guides with an exact one-angle least-squares update.
+            for i in reversed(range(count)):
+                vector = directions[i] * (stiffness[i] * lengths[i])
+                segment = dirs[i] * lengths[i]
+                for j in range(i + 1, count + 1):
+                    vector += (guides[j] - points[j] + segment) * weights[j]
+                wanted = _unit(_project(vector, normal), dirs[i])
+                angle = _planar_angle(dirs[i], wanted, normal)
+                if abs(angle) <= _EPS:
+                    continue
+                # Bounded corrections also avoid abrupt changes near
+                # a singular straight or fully folded pose.
+                angle = max(-math.pi / 12.0, min(math.pi / 12.0, angle))
+                for _ in range(12):
+                    candidate = dirs[:]
+                    candidate[i] = dirs[i].rotateBy(om.MQuaternion(angle, normal)).normal()
+                    new_points = points_for(candidate)
+                    new_score = cost(candidate, new_points)
+                    if valid(new_points) and new_score < score:
+                        improvement += score - new_score
+                        dirs, points, score = candidate, new_points, new_score
+                        break
+                    angle *= 0.5
+            if improvement <= max(1e-12, total * total * 1e-12):
+                break
+        if best is None or score < best[0]:
+            best = (score, points)
+    return best[1] if best is not None else points_for(seeds[-1])
 
 
 def Run(settings, context):
@@ -243,8 +285,7 @@ def Run(settings, context):
     root, goal = initial[0], positions[-1]
     projected_goal = root + _project(goal - root, normal)
     off_plane = abs((goal - root) * normal)
-    solved = _solve(root, projected_goal, directions, lengths,
-                    initial[1] - root, normal, initial)
+    solved = _solve(root, projected_goal, directions, lengths, normal, initial)
     # Rotate each original basis around the fixed plane normal only.
     # Unlike a free world-space swing, this preserves the bend plane and
     # prevents introducing axial twist just to match the source axes.
@@ -290,6 +331,10 @@ def Run(settings, context):
             "solver_residual": (solved[-1] - projected_goal).length(),
             "projected_end_distance": projected_error, "goal_off_plane": off_plane,
             "plane_mode": plane_mode, "plane_normal": tuple(normal),
+            "fit_mode": "progressive_direction_fit",
+            "pair_distances": [(p - c).length() for p, c in zip(final, positions)],
+            "direction_corrections_degrees": [math.degrees(_planar_angle(ref, b - a, normal))
+                for ref, a, b in zip(directions, final, final[1:])],
             "max_plane_error": plane_error, "max_length_error": length_error,
             "root_distance": root_error,
             "rotation_only": True}
