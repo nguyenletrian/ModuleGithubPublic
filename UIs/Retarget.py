@@ -54,6 +54,7 @@ STEP_FILES = (
     ("Connect", "Retarget_Connect.py"),
     ("Animation", "Retarget_Animation.py"),
     ("Import", "Retarget_Import.py"),
+    ("RefMatchToAnim", "Retarget_RefMatchToAnim.py"),
     ("MoveToFrame", "Retarget_MoveToFrame.py"),
     ("AddKey", "Retarget_AddKey.py"),
     ("Constraint", "Retarget_Constraint.py"),
@@ -113,7 +114,7 @@ def _new_step(kind, order):
 
 def _default_steps():
     steps = [_new_step(kind, (index + 1) * 10)
-             for index, (kind, _) in enumerate(STEP_FILES) if kind not in ("Note", "Group", "Import")]
+             for index, (kind, _) in enumerate(STEP_FILES) if kind not in ("Note", "Group", "Import", "RefMatchToAnim")]
     # Optional modules require an object/file or a later Bake stage.
     for step in steps:
         if step["kind"] in ("ScaleFromObjectDistance", "Bake", "MoveToFrame", "AddKey", "CleanAnimation", "Clean", "PythonFile", "Transform",
@@ -1749,7 +1750,7 @@ class RetargetCard(QtWidgets.QFrame):
                     raise ValueError("Select one animation filename in the list to load.")
                 path = item.toolTip()
             return _manual_load_asset(path, self.group_namespace.text(),
-                                      prefer_reference)
+                                      prefer_reference, animation=True)
         return _run_exclusive(work)
 
     def _group_mode_changed(self, *args):
@@ -3204,7 +3205,7 @@ def _animation_folder_key(path):
     return os.path.normcase(os.path.abspath(os.path.expanduser(path))) if path else ""
 
 
-def _manual_load_asset(path, namespace, prefer_reference):
+def _manual_load_asset(path, namespace, prefer_reference, animation=False):
     """Load one configured asset into the current scene, outside Batch."""
     path = str(path or "").strip()
     if not path:
@@ -3214,7 +3215,8 @@ def _manual_load_asset(path, namespace, prefer_reference):
         raise ValueError("Invalid Retarget namespace: " + namespace)
     if namespace == rt.CLIP_NS:
         raise ValueError("Namespace reserved for clips: " + namespace)
-    rt.load_asset(path, namespace, prefer_reference=prefer_reference)
+    loader = rt.load_animation_asset if animation else rt.load_asset
+    loader(path, namespace, prefer_reference=prefer_reference)
     _status("{} complete: {} | {}".format(
         "Reference" if prefer_reference else "Import", namespace, path))
 
@@ -3224,7 +3226,7 @@ def _manual_load_general(path_key, namespace_key, prefer_reference):
         fields = UIs["general_fields"]
         return _manual_load_asset(fields[path_key].text(),
                                   fields[namespace_key].text(),
-                                  prefer_reference)
+                                  prefer_reference, animation=(path_key == "old_animations_path"))
     return _run_exclusive(work)
 
 
@@ -3844,8 +3846,9 @@ def _load_retarget_assets(general, clip, context):
     if pose_path:
         load_asset(pose_path, pose_ns,
                    prefer_reference=general.get("reference_pose_load_mode") == "Reference")
-    load_asset(clip, clip_ns,
-               prefer_reference=general.get("old_animations_load_mode") == "Reference")
+    animation_loader = getattr(rt, "load_animation_asset", load_asset)
+    animation_loader(clip, clip_ns,
+                     prefer_reference=general.get("old_animations_load_mode") == "Reference")
 
     context.update({
         "source_namespace": pose_ns if pose_path else clip_ns,
@@ -4064,8 +4067,8 @@ def _run_animation_group(group, children, general, context, clips, keep_last=Fal
             local.pop("output_path", None)
             local.pop("baked", None)
             _status("{} | Clip {}/{}: {}".format(group["name"], index + 1, len(clips), clip))
-            rt.load_asset(clip, local["source_namespace_animation"],
-                          prefer_reference=settings["old_animations_load_mode"] == "Reference")
+            rt.load_animation_asset(clip, local["source_namespace_animation"],
+                                    prefer_reference=settings["old_animations_load_mode"] == "Reference")
             local["animation_loaded"] = True
             _prepare_target_root(plan, local)
             for child in plan:
