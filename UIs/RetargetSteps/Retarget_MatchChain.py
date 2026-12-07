@@ -1,4 +1,4 @@
-"""Match a joint chain to a control chain, using the final control as the goal."""
+"""Match each joint to its control and aim its child toward the next control in the original plane."""
 import itertools
 import math
 import maya.cmds as cmds
@@ -155,93 +155,6 @@ def _best_planar_angle(original, desired, normal):
     return math.atan2(sine, cosine)
 
 
-def _solve(root, goal, directions, lengths, normal, initial):
-    """Progressive planar fit: preserve source directions, reduce end error.
-
-    Optimize independent world segment angles, not a root-to-goal aim.
-    Distal segments are less expensive to rotate than proximal segments.
-    Soft guides distribute the end correction along the original shape.
-    """
-    count = len(lengths)
-    total = sum(lengths)
-    reference = [om.MVector(root)]
-    for direction, length in zip(directions, lengths):
-        reference.append(reference[-1] + direction * length)
-    residual = goal - reference[-1]
-    guides = [p + residual * ((i / count) ** 2)
-              for i, p in enumerate(reference)]
-    guides[-1] = om.MVector(goal)
-    # Endpoint is the primary positional objective; early segment
-    # directions have greater regularization, avoiding a straight aim.
-    weights = [0.0] + [1.0 + 3.0 * (i / count) ** 2
-                       for i in range(1, count)] + [64.0]
-    stiffness = [8.0 * (1.0 - i / max(1, count - 1)) ** 2 + 0.5
-                 for i in range(count)]
-    axis = _unit(goal - root, directions[0])
-    original_side = normal * ((initial[1] - root) ^ (initial[-1] - root))
-    def points_for(dirs):
-        points = [om.MVector(root)]
-        for direction, length in zip(dirs, lengths):
-            points.append(points[-1] + direction * length)
-        return points
-
-    def valid(points):
-        if count != 2 or abs(original_side) <= _EPS:
-            return True
-        side = normal * ((points[1] - root) ^ (points[-1] - root))
-        return original_side * side >= -_EPS
-
-    def cost(dirs, points):
-        position = sum(w * (p - g).length() ** 2
-                       for w, p, g in zip(weights, points, guides))
-        rotation = sum(k * length ** 2 * (d - ref).length() ** 2
-                       for k, length, d, ref in zip(stiffness, lengths, dirs, directions))
-        return position + rotation
-
-    # A second seed from the original chain helps retain the original
-    # bend side even when the control directions are initially straight.
-    seeds = [list(directions),
-             [(b - a).normal() for a, b in zip(initial, initial[1:])]]
-    best = None
-    for seed in seeds:
-        dirs = seed[:]
-        points = points_for(dirs)
-        if not valid(points):
-            continue
-        score = cost(dirs, points)
-        for _ in range(192):
-            improvement = 0.0
-            # Distal first; solve each segment against all remaining
-            # guides with an exact one-angle least-squares update.
-            for i in reversed(range(count)):
-                vector = directions[i] * (stiffness[i] * lengths[i])
-                segment = dirs[i] * lengths[i]
-                for j in range(i + 1, count + 1):
-                    vector += (guides[j] - points[j] + segment) * weights[j]
-                wanted = _unit(_project(vector, normal), dirs[i])
-                angle = _planar_angle(dirs[i], wanted, normal)
-                if abs(angle) <= _EPS:
-                    continue
-                # Bounded corrections also avoid abrupt changes near
-                # a singular straight or fully folded pose.
-                angle = max(-math.pi / 12.0, min(math.pi / 12.0, angle))
-                for _ in range(12):
-                    candidate = dirs[:]
-                    candidate[i] = dirs[i].rotateBy(om.MQuaternion(angle, normal)).normal()
-                    new_points = points_for(candidate)
-                    new_score = cost(candidate, new_points)
-                    if valid(new_points) and new_score < score:
-                        improvement += score - new_score
-                        dirs, points, score = candidate, new_points, new_score
-                        break
-                    angle *= 0.5
-            if improvement <= max(1e-12, total * total * 1e-12):
-                break
-        if best is None or score < best[0]:
-            best = (score, points)
-    return best[1] if best is not None else points_for(seeds[-1])
-
-
 def Run(settings, context):
     data = NormalizeSettings(settings)
     pairs = []
@@ -272,40 +185,49 @@ def Run(settings, context):
     positions = [_position(node) for node in controls]
     initial = [_position(node) for node in joints]
     lengths = [(b - a).length() for a, b in zip(initial, initial[1:])]
-    vectors = [b - a for a, b in zip(positions, positions[1:])]
-    if min(lengths) <= _EPS or min(v.length() for v in vectors) <= _EPS:
-        raise ValueError("Match Chain: coincident consecutive objects.")
+    if min(lengths) <= _EPS:
+        raise ValueError("Match Chain: coincident consecutive joints.")
     original_bases = [_world_axes(joint) for joint in joints]
     normal, plane_mode, plane_tol = _chain_plane(initial, original_bases[0], lengths)
-    initial_dirs = [(b - a).normal() for a, b in zip(initial, initial[1:])]
-    directions = [_unit(_project(v, normal), fallback)
-                  for v, fallback in zip(vectors, initial_dirs)]
     bases = [_axis_mapping(_world_axes(src), basis)[2]
              for (src, _), basis in zip(pairs, original_bases)]
     root, goal = initial[0], positions[-1]
     projected_goal = root + _project(goal - root, normal)
     off_plane = abs((goal - root) * normal)
-    solved = _solve(root, projected_goal, directions, lengths, normal, initial)
-    # Rotate each original basis around the fixed plane normal only.
-    # Unlike a free world-space swing, this preserves the bend plane and
-    # prevents introducing axial twist just to match the source axes.
     saved = {joint: cmds.getAttr(joint + ".rotate")[0] for joint in joints}
+    corrections = []
+    closest_errors = []
     try:
         for i, joint in enumerate(joints):
-            if i == len(joints) - 1:
-                angle = _best_planar_angle(original_bases[i], bases[i], normal)
-            else:
-                angle = _planar_angle(initial_dirs[i], solved[i + 1] - solved[i], normal)
+            # Match this control's mapped axes as closely as the original
+            # bend plane permits, before applying the next-pair correction.
+            angle = _best_planar_angle(original_bases[i], bases[i], normal)
             _set_rotation(joint, _quaternion(_rotate_basis(original_bases[i], normal, angle)))
             if i == len(joints) - 1:
-                continue
+                break
+            child = joints[i + 1]
+            pivot = _position(joint)
+            # On the fixed-length planar circle, the nearest point to the
+            # next control is in its projected radial direction. If that
+            # projection is zero, all angles tie: keep the matched rotation.
+            desired = _project(positions[i + 1] - pivot, normal)
+            actual = _position(child) - pivot
+            correction = _planar_angle(actual, desired, normal)
+            total = 0.0
             for _ in range(4):
-                actual = _position(joints[i + 1]) - _position(joint)
-                desired = solved[i + 1] - _position(joint)
-                correction = _planar_angle(actual, desired, normal)
                 if abs(correction) <= _EPS:
                     break
                 _set_rotation(joint, _quaternion(_rotate_basis(_world_axes(joint), normal, correction)))
+                total += correction
+                actual = _position(child) - _position(joint)
+                desired = _project(positions[i + 1] - _position(joint), normal)
+                correction = _planar_angle(actual, desired, normal)
+            corrections.append(math.degrees(total))
+            offset = positions[i + 1] - _position(joint)
+            radius = _project(offset, normal).length()
+            minimum = math.hypot(radius - lengths[i], offset * normal)
+            actual_distance = (_position(child) - positions[i + 1]).length()
+            closest_errors.append(max(0.0, actual_distance - minimum))
         final = [_position(joint) for joint in joints]
         plane_error = max(abs((p - root) * normal) for p in final)
         length_error = max(abs((b - a).length() - length)
@@ -322,19 +244,18 @@ def Run(settings, context):
     projected_error = (final[-1] - projected_goal).length()
     if off_plane > plane_tol:
         cmds.warning("Match Chain: goal is outside the original plane by {:.6g}; using its projection.".format(off_plane))
-    if projected_error > plane_tol:
-        cmds.warning("Match Chain projected end residual: {:.6g} (chain reach or transform basis).".format(projected_error))
+    if max(closest_errors, default=0.0) > plane_tol:
+        cmds.warning("Match Chain: transform basis prevented closest-point aim; max excess distance {:.6g}.".format(max(closest_errors)))
     if context.get("pairs") and context.get("bind"):
         context["bind"] = rt.capture_bind(context["pairs"], context["source_namespace"], context["target_namespace"])
     return {"matched": len(joints), "end_control": controls[-1],
             "end_joint": joints[-1], "end_distance": error,
-            "solver_residual": (solved[-1] - projected_goal).length(),
             "projected_end_distance": projected_error, "goal_off_plane": off_plane,
             "plane_mode": plane_mode, "plane_normal": tuple(normal),
-            "fit_mode": "progressive_direction_fit",
+            "fit_mode": "sequential_next_control_aim",
             "pair_distances": [(p - c).length() for p, c in zip(final, positions)],
-            "direction_corrections_degrees": [math.degrees(_planar_angle(ref, b - a, normal))
-                for ref, a, b in zip(directions, final, final[1:])],
+            "direction_corrections_degrees": corrections,
+            "max_closest_point_excess": max(closest_errors, default=0.0),
             "max_plane_error": plane_error, "max_length_error": length_error,
             "root_distance": root_error,
             "rotation_only": True}
