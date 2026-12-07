@@ -2531,7 +2531,7 @@ class RetargetCard(QtWidgets.QFrame):
                 namespace_row.addLayout(column, 1)
             parent.addLayout(namespace_row)
             if self.kind == "MatchChain":
-                label = QtWidgets.QLabel("Root to End | Last Control = Aim Goal | Rotation Only")
+                label = QtWidgets.QLabel("Root to End | Last Control = Aim Goal | Preserve Joint Plane | Rotation Only")
                 label.setWordWrap(True)
                 parent.addWidget(label)
         self.rotate_pair_layout = QtWidgets.QVBoxLayout()
