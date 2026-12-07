@@ -453,7 +453,7 @@ def _validate_entries(records):
             defaults = _module(kind).NormalizeSettings(settings if old_kind == "Import" else {})
         if kind == "Group":
             defaults.pop("old_animations_load_mode", None)
-        if kind in ("Transform", "PoleVector", "CopyAttribute", "CreateJoint", "MatchSavedMatrix"):
+        if kind in ("RenameFBX", "Transform", "PoleVector", "CopyAttribute", "CreateJoint", "MatchSavedMatrix"):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "Constraint":
             defaults = _module(kind).NormalizeSettings(defaults)
@@ -490,6 +490,8 @@ def _validate_entries(records):
             label = "Match Transform (Matrix)"
         if kind == "Clean":
             label = "Clean Scene"
+        if kind == "RenameFBX" and label == "Rename FBX Names":
+            label = _module(kind).LABEL
         cleaned.append({
             "id": key, "kind": kind,
             "name": label,
@@ -1861,6 +1863,44 @@ class RetargetCard(QtWidgets.QFrame):
             _refresh_group_cards()
 
     def _add_field(self, parent, label, key, kind, value, options):
+        if kind == "fbx_namespace_roles":
+            rows = []
+            namespace_list = QtWidgets.QVBoxLayout()
+            namespace_list.setSpacing(3)
+            roles = tuple(options)
+            def add_namespace(selected=None):
+                line = QtWidgets.QWidget(self.details)
+                layout = QtWidgets.QHBoxLayout(line)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.setSpacing(4)
+                role = QtWidgets.QComboBox()
+                role.addItems(list(roles))
+                used = {row[1].currentText() for row in rows}
+                role.setCurrentText(selected or next((r for r in roles if r not in used), roles[0]))
+                role.currentIndexChanged.connect(_queue_save)
+                delete = QtWidgets.QPushButton("X")
+                delete.setFixedWidth(24)
+                layout.addWidget(QtWidgets.QLabel("Namespace"))
+                layout.addWidget(role, 1)
+                layout.addWidget(delete)
+                row = (line, role)
+                rows.append(row)
+                namespace_list.addWidget(line)
+                def remove_namespace(checked=False):
+                    rows.remove(row)
+                    namespace_list.removeWidget(line)
+                    line.deleteLater()
+                    _queue_save()
+                delete.clicked.connect(remove_namespace)
+                _queue_save()
+            for selected in value or []:
+                add_namespace(selected)
+            parent.addLayout(namespace_list)
+            add = QtWidgets.QPushButton("+ Add Namespace")
+            add.clicked.connect(lambda checked=False: add_namespace())
+            parent.addWidget(add)
+            self.widgets[key] = (kind, rows)
+            return
         if kind == "note":
             widget = QtWidgets.QPlainTextEdit()
             widget.setPlainText(str(value or ""))
@@ -3165,6 +3205,8 @@ class RetargetCard(QtWidgets.QFrame):
                 continue
             if kind == "pairs":
                 value = self._pairs()
+            elif kind == "fbx_namespace_roles":
+                value = list(dict.fromkeys(role.currentText() for _, role in widget))
             elif kind == "saved_matrix_items":
                 value = [{"matrix": json.loads(row["matrix"].text()) if row["matrix"].text() else [],
                           "matrix_space": row["matrix_space"],
