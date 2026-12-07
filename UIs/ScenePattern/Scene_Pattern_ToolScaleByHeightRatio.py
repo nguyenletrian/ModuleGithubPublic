@@ -78,9 +78,13 @@ def CalculateScale(data):
     p2 = cmds.xform(root2, q=True, ws=True, scalePivot=True)
     d1 = _ratio_distance(p1, cmds.pointPosition(vertex1, world=True))
     d2 = _ratio_distance(p2, cmds.pointPosition(vertex2, world=True))
-    s1 = tuple(cmds.getAttr(root1 + ".scale")[0])
-    s2 = tuple(cmds.getAttr(root2 + ".scale")[0])
-    factor, result = _ratio_scale(d1, d2, h1, h2, s2)
+    # The artist supplies the current uniform scales at which the vertices are measured.
+    s1 = float(data.get("scale1", 1.0))
+    s2 = float(data.get("scale2", 1.0))
+    if not all(math.isfinite(v) and v > 0 for v in (s1, s2)):
+        raise ValueError("Current scales must be positive finite numbers.")
+    # d1 already contains the reference's current scale; do not multiply it twice.
+    factor, result = _ratio_scale(d1, d2, h1, h2, (s2, s2, s2))
     return {"root1": root1, "root2": root2, "vertex1": vertex1, "vertex2": vertex2,
             "distance1": d1, "distance2": d2, "scale1": s1, "scale2": s2,
             "factor": factor, "result_scale": result, "target_distance": d1 * h2 / h1}
@@ -143,7 +147,7 @@ def Load(data, listUI, *args):
     layout = cmds.columnLayout(parent=listUI, adjustableColumn=True, rowSpacing=4)
 
     def read_inputs():
-        return {key: (cmds.floatField(ui, q=True, value=True) if key.startswith("height")
+        return {key: (cmds.floatField(ui, q=True, value=True) if key.startswith(("height", "scale"))
                       else cmds.textField(ui, q=True, text=True).strip())
                 for key, ui in inputs.items()}
 
@@ -212,10 +216,14 @@ def Load(data, listUI, *args):
         key = "height" + suffix
         inputs[key] = cmds.floatField(parent=row, value=float(saved.get(key, 170.0 if number == 1 else 169.0)),
                                       minValue=0.001, precision=3, changeCommand=clear_result)
+        row = cmds.rowLayout(parent=layout, numberOfColumns=2, adjustableColumn=2)
+        cmds.text(parent=row, label="Current Scale", width=100)
+        key = "scale" + suffix
+        inputs[key] = cmds.floatField(parent=row, value=float(saved.get(key, 1.0)),
+                                      precision=9, changeCommand=clear_result)
         cmds.separator(parent=layout, height=8, style="in")
 
-    for label, key in (("Current Scale 1", "scale1"), ("Current Scale 2", "scale2"),
-                       ("Distance 1", "distance1"), ("Distance 2", "distance2"),
+    for label, key in (("Distance 1", "distance1"), ("Distance 2", "distance2"),
                        ("Target Distance 2", "target_distance"), ("Scale Multiplier", "factor"),
                        ("Result Scale XYZ", "result_scale")):
         row = cmds.rowLayout(parent=layout, numberOfColumns=2, adjustableColumn=2)
@@ -226,4 +234,5 @@ def Load(data, listUI, *args):
     cmds.button(parent=row, label="Save", command=save, width=70)
     cmds.button(parent=row, label="Run", command=run, width=70)
     cmds.button(parent=row, label="Export Py", command=export, width=90)
-    cmds.text(parent=layout, label="Calculate = preview only. Run = apply to Root 2.", align="left")
+    cmds.text(parent=layout, label="Enter current scales manually; Calculate = preview only.", align="left")
+    cmds.text(parent=layout, label="Run applies XYZ to Root 2. Update Scale 2 before recalculating.", align="left")
