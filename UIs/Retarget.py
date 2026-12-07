@@ -50,6 +50,7 @@ STEP_FILES = (
     ("Mapping", "Retarget_Mapping.py"),
     ("MatchRotatePair", "Retarget_MatchRotatePair.py"),
     ("MatchRotate", "Retarget_MatchRotate.py"),
+    ("MatchChain", "Retarget_MatchChain.py"),
     ("CreateJoint", "Retarget_CreateJoint.py"),
     ("PoleVector", "Retarget_PoleVector.py"),
     ("Connect", "Retarget_Connect.py"),
@@ -119,7 +120,7 @@ def _default_steps():
     # Optional modules require an object/file or a later Bake stage.
     for step in steps:
         if step["kind"] in ("ScaleFromObjectDistance", "Bake", "MoveToFrame", "AddKey", "CleanAnimation", "Clean", "PythonFile", "Transform",
-                            "OffsetPosition", "SetValue", "CopyAttribute", "MatchTransform", "MatchRotatePair", "MatchRotate", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint"):
+                            "OffsetPosition", "SetValue", "CopyAttribute", "MatchTransform", "MatchRotatePair", "MatchRotate", "MatchChain", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint"):
             step["enabled"] = False
     return steps
 
@@ -455,7 +456,7 @@ def _validate_entries(records):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "Constraint":
             defaults = _module(kind).NormalizeSettings(defaults)
-        if kind == "MatchRotate":
+        if kind in ("MatchRotate", "MatchChain"):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "SetValue" and "items" not in settings:
             defaults["items"] = ([{
@@ -1343,7 +1344,7 @@ def _mapping_item(pair):
 
 def _module_field_columns(kind, descriptors):
     """Partition UI fields without changing their keys or JSON values."""
-    if kind in ("SetValue", "Transform", "PoleVector", "MatchRotatePair", "MatchRotate", "MatchTransform", "Constraint", "Connect", "Bake", "Clean", "CleanAnimation"):
+    if kind in ("SetValue", "Transform", "PoleVector", "MatchRotatePair", "MatchRotate", "MatchChain", "MatchTransform", "Constraint", "Connect", "Bake", "Clean", "CleanAnimation"):
         return "", [], "", [], descriptors
     paired = {
         "CopyAttribute": (("source_role", "from"), ("target_role", "to"),
@@ -1640,7 +1641,7 @@ class RetargetCard(QtWidgets.QFrame):
         detail.setContentsMargins(7, 5, 5, 3)
         detail.setSpacing(6)
         self.name = None
-        if self.kind not in ("Note", "MatchTransform", "MatchRotate", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint", "Bake", "Clean", "CleanAnimation"):
+        if self.kind not in ("Note", "MatchTransform", "MatchRotate", "MatchChain", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint", "Bake", "Clean", "CleanAnimation"):
             name_label = QtWidgets.QLabel("Group Name" if self.kind == "Group" else "Module Name")
             detail.addWidget(name_label)
             self.name = QtWidgets.QLineEdit(record["name"])
@@ -2502,15 +2503,15 @@ class RetargetCard(QtWidgets.QFrame):
     def _make_rotate_pairs(self, parent, pairs):
         """Editable pairs; mapped Match Transform owns shared asset roles."""
         self.rotate_pair_rows = []
-        if self.kind == "MatchRotate":
+        if self.kind in ("MatchRotate", "MatchChain"):
             module = _module(self.kind)
             data = module.NormalizeSettings(_get_step(self.identifier)["data"])
             pairs = data["pairs"]
             self.match_roles = {}
             namespace_row = QtWidgets.QHBoxLayout()
             namespace_row.setSpacing(6)
-            for key, title in (("from_role", "Source Namespace"),
-                               ("to_role", "Affect Namespace")):
+            for key, title in (("from_role", "Control Namespace" if self.kind == "MatchChain" else "Source Namespace"),
+                               ("to_role", "Joint Namespace" if self.kind == "MatchChain" else "Affect Namespace")):
                 column = QtWidgets.QVBoxLayout()
                 column.setSpacing(3)
                 label = QtWidgets.QLabel(title)
@@ -2529,6 +2530,10 @@ class RetargetCard(QtWidgets.QFrame):
                 column.addWidget(role)
                 namespace_row.addLayout(column, 1)
             parent.addLayout(namespace_row)
+            if self.kind == "MatchChain":
+                label = QtWidgets.QLabel("Root to End | Last Control = Aim Goal | Rotation Only")
+                label.setWordWrap(True)
+                parent.addWidget(label)
         self.rotate_pair_layout = QtWidgets.QVBoxLayout()
         self.rotate_pair_layout.setSpacing(5)
         for item in pairs if isinstance(pairs, list) else []:
@@ -2650,7 +2655,7 @@ class RetargetCard(QtWidgets.QFrame):
 
     def _add_rotate_pair_row(self, data=None):
         vector = self.kind == "MatchRotatePair"
-        mapped_transform = self.kind == "MatchRotate"
+        mapped_transform = self.kind in ("MatchRotate", "MatchChain")
         constraint = self.kind in ("Constraint", "Connect")
         data = _module(self.kind).PairData(
             data if isinstance(data, dict) else {})
@@ -2693,7 +2698,7 @@ class RetargetCard(QtWidgets.QFrame):
                 title.setToolTip("Read transform from this object" if side == "from"
                                  else "Apply selected transform channels to this object")
                 column.addWidget(title)
-            fields = [(side, side.title())]
+            fields = [(side, ("Control" if side == "from" else "Joint") if self.kind == "MatchChain" else side.title())]
             if vector:
                 fields.append((side + "_child", side.title() + " Child"))
             for key, placeholder in fields:
@@ -2740,6 +2745,8 @@ class RetargetCard(QtWidgets.QFrame):
                     ("position", "P", "Match world position"),
                     ("rotate", "R", "Match world rotation with automatic axis mapping"),
                     ("scale", "S", "Match world scale magnitudes using mapped axes")):
+                if self.kind == "MatchChain":
+                    continue
                 check = QtWidgets.QCheckBox(short)
                 check.setChecked(data[channel])
                 check.setToolTip(tooltip)
@@ -3181,7 +3188,7 @@ class RetargetCard(QtWidgets.QFrame):
             values = _module("Constraint").NormalizeSettings(values)
         elif self.kind == "MatchTransform":
             values = {"pairs": values.get("pairs", [])}
-        elif self.kind == "MatchRotate":
+        elif self.kind in ("MatchRotate", "MatchChain"):
             values = _module(self.kind).NormalizeSettings(values)
         return {"name": name, "order": self.order.value(),
                 "enabled": self.enabled.isChecked() if self.enabled is not None else False,
