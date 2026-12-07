@@ -4,6 +4,7 @@ Rig = New Rig namespace, Anim = animation namespace, REF = Reference Pose.
 Values are additive channel offsets; scale is not multiplied.
 """
 import math
+import re
 
 import maya.cmds as cmds
 import NLTA_RetargetV2 as rt
@@ -17,6 +18,7 @@ _GROUPS = ("translate", "rotate", "scale")
 def ItemData(item):
     return {"source": str(item.get("source") or "Rig"),
             "object": str(item.get("object") or "").strip(),
+            "mirror": bool(item.get("mirror", False)),
             "offsets": _offsets(item.get("offsets"))}
 
 
@@ -77,6 +79,25 @@ def _offsets(data):
     return result
 
 
+def _mirror_name(name):
+    """Swap explicit side tokens without changing unrelated letters."""
+    swaps = {"L": "R", "R": "L", "l": "r", "r": "l",
+             "Left": "Right", "Right": "Left",
+             "left": "right", "right": "left",
+             "LEFT": "RIGHT", "RIGHT": "LEFT"}
+    patterns = (
+        r"(?<=FBXASC032)[LR](?=FBXASC032)",
+        r"(?<![A-Za-z0-9])(?:Left|Right|left|right|LEFT|RIGHT|L|R|l|r)(?![A-Za-z0-9])",
+        r"^(?:Left|Right)(?=[A-Z0-9])",
+        r"(?:Left|Right)$",
+    )
+    for pattern in patterns:
+        mirrored, count = re.subn(pattern, lambda match: swaps[match.group()], name)
+        if count:
+            return mirrored
+    return name
+
+
 def Run(settings, context):
     changes = {}
     objects = []
@@ -89,20 +110,30 @@ def Run(settings, context):
             raise ValueError("Extra Transform Item {}: pick an object.".format(index))
         namespace = _namespace(item["source"], context)
         node = rt.resolve(namespace, name)
-        objects.append(node)
-        # Validate all channels before writing. Repeated entries accumulate
-        # additive offsets in item order without reading stale scene values.
-        for group in _GROUPS:
-            for axis, delta in zip(_AXES, offsets[group]):
-                if delta == 0.0:
-                    continue
-                plug = "{}.{}{}".format(node, group, axis)
-                if not cmds.getAttr(plug, settable=True):
-                    raise ValueError("Transform channel is locked/connected: " + plug)
-                current = changes[plug] if plug in changes else cmds.getAttr(plug)
-                if not isinstance(current, (float, int)):
-                    raise ValueError("Transform channel is not numeric: " + plug)
-                changes[plug] = float(current) + delta
+        nodes = [node]
+        if item["mirror"]:
+            leaf = rt.leaf(node)
+            opposite = _mirror_name(leaf)
+            if opposite != leaf:
+                mirrored = rt.resolve(namespace, opposite)
+                if mirrored != node:
+                    nodes.append(mirrored)
+        # Apply the same additive local channel offsets on both sides.
+        # Preflight every destination before writing; repeated entries
+        # accumulate in item order, as in the original module.
+        for destination in nodes:
+            objects.append(destination)
+            for group in _GROUPS:
+                for axis, delta in zip(_AXES, offsets[group]):
+                    if delta == 0.0:
+                        continue
+                    plug = "{}.{}{}".format(destination, group, axis)
+                    if not cmds.getAttr(plug, settable=True):
+                        raise ValueError("Transform channel is locked/connected: " + plug)
+                    current = changes[plug] if plug in changes else cmds.getAttr(plug)
+                    if not isinstance(current, (float, int)):
+                        raise ValueError("Transform channel is not numeric: " + plug)
+                    changes[plug] = float(current) + delta
 
     for plug, value in changes.items():
         cmds.setAttr(plug, value)
