@@ -54,8 +54,17 @@ def Run(settings, context):
                           and context.get("source_namespace_animation") == namespace
                           and rt.namespace_nodes(namespace))
     if not already_loaded:
-        # Never merge into or replace an existing skeleton.
-        rt.load_animation_asset(path, namespace, prefer_reference=False)
+        # Maya and FBX FillTimeline may change the scene's playback range.
+        # Keep the user's range and current frame, including on import failure.
+        flags = ("minTime", "maxTime", "animationStartTime", "animationEndTime")
+        playback = {flag: cmds.playbackOptions(q=True, **{flag: True}) for flag in flags}
+        current = cmds.currentTime(q=True)
+        try:
+            # Never merge into or replace an existing skeleton.
+            rt.load_animation_asset(path, namespace, prefer_reference=False)
+        finally:
+            cmds.playbackOptions(**playback)
+            cmds.currentTime(current)
     nodes = rt.namespace_nodes(namespace)
     keyed = sum(bool(cmds.keyframe(node + "." + attr, q=True, kc=True))
                 for node in nodes
