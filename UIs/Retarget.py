@@ -42,6 +42,7 @@ STEP_FILES = (
     ("Scale", "Retarget_Scale.py"),
     ("ScaleFromObjectDistance", "Retarget_ScaleFromObjectDistance.py"),
     ("MatchTransform", "Retarget_MatchTransform.py"),
+    ("MatchSavedMatrix", "Retarget_MatchSavedMatrix.py"),
     ("Transform", "Retarget_Transform.py"),  # Legacy kind: Extra Transform.
     ("SetValue", "Retarget_SetValue.py"),
     ("CopyAttribute", "Retarget_CopyAttribute.py"),
@@ -118,7 +119,7 @@ def _default_steps():
     # Optional modules require an object/file or a later Bake stage.
     for step in steps:
         if step["kind"] in ("ScaleFromObjectDistance", "Bake", "MoveToFrame", "AddKey", "CleanAnimation", "Clean", "PythonFile", "Transform",
-                            "OffsetPosition", "SetValue", "CopyAttribute", "MatchTransform", "MatchRotatePair", "MatchRotate", "CreateJoint", "PoleVector", "Connect", "Constraint"):
+                            "OffsetPosition", "SetValue", "CopyAttribute", "MatchTransform", "MatchRotatePair", "MatchRotate", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint"):
             step["enabled"] = False
     return steps
 
@@ -450,7 +451,7 @@ def _validate_entries(records):
             defaults = _module(kind).NormalizeSettings(settings if old_kind == "Import" else {})
         if kind == "Group":
             defaults.pop("old_animations_load_mode", None)
-        if kind in ("Transform", "PoleVector", "CopyAttribute", "CreateJoint"):
+        if kind in ("Transform", "PoleVector", "CopyAttribute", "CreateJoint", "MatchSavedMatrix"):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "Constraint":
             defaults = _module(kind).NormalizeSettings(defaults)
@@ -1639,7 +1640,7 @@ class RetargetCard(QtWidgets.QFrame):
         detail.setContentsMargins(7, 5, 5, 3)
         detail.setSpacing(6)
         self.name = None
-        if self.kind not in ("Note", "MatchTransform", "MatchRotate", "CreateJoint", "PoleVector", "Connect", "Constraint", "Bake", "Clean", "CleanAnimation"):
+        if self.kind not in ("Note", "MatchTransform", "MatchRotate", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint", "Bake", "Clean", "CleanAnimation"):
             name_label = QtWidgets.QLabel("Group Name" if self.kind == "Group" else "Module Name")
             detail.addWidget(name_label)
             self.name = QtWidgets.QLineEdit(record["name"])
@@ -1984,11 +1985,11 @@ class RetargetCard(QtWidgets.QFrame):
             self._make_rotate_pairs(parent, value)
             self.widgets[key] = (kind, self.rotate_pair_rows)
             return
-        if kind == "create_joint_items":
+        if kind in ("create_joint_items", "saved_matrix_items"):
             self.create_joint_rows = []
             self.create_joint_list = QtWidgets.QVBoxLayout()
             self.create_joint_list.setSpacing(4)
-            data = _module("CreateJoint").NormalizeSettings(_get_step(self.identifier)["data"])
+            data = _module(self.kind).NormalizeSettings(_get_step(self.identifier)["data"])
             for item in data["items"]:
                 self._add_create_joint_item(item)
             parent.addLayout(self.create_joint_list)
@@ -2267,7 +2268,9 @@ class RetargetCard(QtWidgets.QFrame):
         _queue_save()
 
     def _add_create_joint_item(self, data=None):
-        data = _module("CreateJoint").JointData(data or {})
+        saved_matrix = self.kind == "MatchSavedMatrix"
+        data = (_module(self.kind).ItemData(data or {}) if saved_matrix
+                else _module("CreateJoint").JointData(data or {}))
         frame = QtWidgets.QFrame(self.details)
         frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
         parent = QtWidgets.QVBoxLayout(frame)
@@ -2302,11 +2305,11 @@ class RetargetCard(QtWidgets.QFrame):
         line.setSpacing(4)
         role = QtWidgets.QComboBox()
         role.addItems(["Rig", "Anim", "REF"])
-        role.setCurrentText(data["parent_role"])
+        role.setCurrentText(data["target_role" if saved_matrix else "parent_role"])
         role.currentIndexChanged.connect(_queue_save)
-        field = QtWidgets.QLineEdit(data["parent"])
+        field = QtWidgets.QLineEdit(data["target" if saved_matrix else "parent"])
         field.setMinimumWidth(0)
-        field.setPlaceholderText("Parent")
+        field.setPlaceholderText("Affect Object" if saved_matrix else "Parent")
         field.textChanged.connect(_queue_save)
         pick = QtWidgets.QPushButton("Pick")
         pick.setFixedWidth(44)
@@ -2318,6 +2321,26 @@ class RetargetCard(QtWidgets.QFrame):
         parent.addLayout(line)
         fields["parent_role"] = role
         fields["parent"] = field
+
+        if saved_matrix:
+            options = QtWidgets.QHBoxLayout()
+            options.setSpacing(4)
+            mirror = QtWidgets.QCheckBox("Mirror")
+            mirror.setToolTip("Mirror the saved world matrix across YZ and swap L/R Affect names")
+            mirror.setChecked(data["mirror"])
+            mirror.toggled.connect(_queue_save)
+            options.addWidget(mirror)
+            options.addStretch(1)
+            delete = QtWidgets.QPushButton("X")
+            delete.setFixedWidth(24)
+            options.addWidget(delete)
+            parent.addLayout(options)
+            fields["mirror"] = mirror
+            self.create_joint_rows.append(fields)
+            self.create_joint_list.addWidget(frame)
+            delete.clicked.connect(lambda checked=False: self._remove_create_joint_item(fields))
+            _queue_save()
+            return
 
         name = QtWidgets.QLineEdit(data["name"])
         name.setMinimumWidth(0)
@@ -3052,6 +3075,11 @@ class RetargetCard(QtWidgets.QFrame):
                 continue
             if kind == "pairs":
                 value = self._pairs()
+            elif kind == "saved_matrix_items":
+                value = [{"matrix": json.loads(row["matrix"].text()) if row["matrix"].text() else [],
+                          "target_role": row["parent_role"].currentText(),
+                          "target": row["parent"].text().strip(),
+                          "mirror": row["mirror"].isChecked()} for row in widget]
             elif kind == "create_joint_items":
                 value = [{"matrix": json.loads(row["matrix"].text()) if row["matrix"].text() else [],
                           "parent_role": row["parent_role"].currentText(),
@@ -3143,7 +3171,7 @@ class RetargetCard(QtWidgets.QFrame):
             values = _module("Import").NormalizeSettings(values)
         if self.kind == "Bake":
             values = _module("Bake").NormalizeSettings(values)
-        elif self.kind in ("SetValue", "Transform", "PoleVector", "CreateJoint"):
+        elif self.kind in ("SetValue", "Transform", "PoleVector", "CreateJoint", "MatchSavedMatrix"):
             values = {"items": values.get("items", [])}
         elif self.kind == "MatchRotatePair":
             values = {"pairs": values.get("pairs", [])}
