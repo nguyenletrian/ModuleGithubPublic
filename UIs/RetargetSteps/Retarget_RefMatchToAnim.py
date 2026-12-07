@@ -56,12 +56,66 @@ def _same_keys(a, b):
                     for x, y in zip(a[1], b[1])))
 
 
-def _replace_plan(source_keys, existing_keys, clip_start, clip_end):
-    """Replace the clip interval; preserve REF key times and values outside it."""
-    outside = [(t, v) for t, v in zip(*existing_keys)
-               if t < clip_start or t > clip_end]
-    expected = sorted(outside + list(zip(*source_keys)), key=lambda pair: pair[0])
-    return (tuple(t for t, _ in expected), tuple(v for _, v in expected)), len(outside)
+def _world_matrix(node):
+    return tuple(cmds.xform(node, q=True, ws=True, matrix=True))
+
+
+def _matrix_error(a, b):
+    return max(abs(x - y) for x, y in zip(a, b))
+
+
+def _outside(keys, start, end):
+    pairs = [(t, v) for t, v in zip(*keys) if t < start or t > end]
+    return tuple(t for t, _ in pairs), tuple(v for _, v in pairs)
+
+
+def _connection(plug):
+    # A direct connection is needed for temporarily freeing the destination.
+    incoming = cmds.listConnections(plug, s=True, d=False, plugs=True,
+                                    skipConversionNodes=True) or []
+    if incoming:
+        if len(incoming) != 1:
+            raise ValueError("Multiple drivers: " + plug)
+        output = incoming[0]
+        if cmds.nodeType(output.rsplit(".", 1)[0]) not in (
+                "animCurveTA", "animCurveTL", "animCurveTT", "animCurveTU"):
+            raise ValueError("Driven: " + plug)
+        outputs = cmds.listConnections(output, s=False, d=True, plugs=True,
+                                       skipConversionNodes=True) or []
+        if len(set(outputs)) > 1:
+            raise ValueError("Shared curve: " + plug)
+    direct = cmds.connectionInfo(plug, sourceFromDestination=True) or ""
+    if direct and not incoming:
+        raise ValueError("Unsupported driver: " + plug)
+    if not cmds.getAttr(plug, settable=True):
+        raise ValueError("Not settable: " + plug)
+    return direct
+
+
+def _pose_properties(node):
+    # xform(matrix) can introduce shear when the parent basis differs. Do
+    # not silently change the static rig definition in order to match a pose.
+    names = ["shear", "rotateAxis", "rotatePivot", "rotatePivotTranslate",
+             "scalePivot", "scalePivotTranslate", "rotateOrder"]
+    if cmds.nodeType(node) == "joint":
+        names += ["jointOrient", "segmentScaleCompensate"]
+    result = {}
+    for attr in names:
+        plug = node + "." + attr
+        value = cmds.getAttr(plug)
+        result[plug] = tuple(value[0]) if isinstance(value, list) else value
+    return result
+
+
+def _restore_properties(saved):
+    for plug, value in saved.items():
+        actual = cmds.getAttr(plug)
+        actual = tuple(actual[0]) if isinstance(actual, list) else actual
+        if actual != value:
+            if isinstance(value, tuple):
+                cmds.setAttr(plug, *value, type="double3")
+            else:
+                cmds.setAttr(plug, value)
 
 
 def Run(settings, context):
@@ -95,97 +149,124 @@ def Run(settings, context):
     if not source_keys:
         raise ValueError("Ref match to Anim: no TRS keys in " + source_ns
                          + ". Import the animation FBX with an animation take first.")
-    by_name = {}
-    for node in target:
-        by_name.setdefault(rt.leaf(node), []).append(node)
-    source_by_name = {}
-    for node in source:
-        source_by_name.setdefault(rt.leaf(node), []).append(node)
+    # Match every skeleton transform, including channels without source keys.
+    def index_nodes(nodes):
+        result = {}
+        for node in nodes:
+            name = rt.leaf(node)
+            if name in result:
+                raise ValueError("Ref match to Anim: ambiguous skeleton name: " + name)
+            result[name] = node
+        return result
 
-    plan, missing, blocked = [], [], []
-    for src_plug, keys in source_keys.items():
-        src, attr = src_plug.rsplit(".", 1)
-        name = rt.leaf(src)
-        matches = by_name.get(name, [])
-        if not matches:
-            missing.append(src_plug)
-            continue
-        if len(matches) != 1 or len(source_by_name[name]) != 1:
-            blocked.append("Ambiguous: " + src_plug)
-            continue
-        dst_plug = matches[0] + "." + attr
-        if not cmds.getAttr(dst_plug, settable=True):
-            blocked.append("Not settable: " + dst_plug)
-            continue
-        # Never replace a driven or shared curve connection.
-        incoming = cmds.listConnections(dst_plug, s=True, d=False,
-                                        plugs=True, skipConversionNodes=True) or []
-        for output in incoming:
-            node = output.rsplit(".", 1)[0]
-            if cmds.nodeType(node) not in ("animCurveTA", "animCurveTL",
-                                           "animCurveTT", "animCurveTU"):
-                blocked.append("Driven: " + dst_plug)
-                break
-            outputs = cmds.listConnections(output, s=False, d=True, plugs=True,
-                                           skipConversionNodes=True) or []
-            if len(set(outputs)) > 1:
-                blocked.append("Shared curve: " + dst_plug)
-                break
-        else:
-            plan.append((src_plug, dst_plug, keys))
+    by_name = index_nodes(target)
+    source_by_name = index_nodes(source)
+    missing = sorted(set(source_by_name) - set(by_name))
+    if missing:
+        raise ValueError("Ref match to Anim: missing skeleton nodes: " + ", ".join(missing[:12]))
+    pairs = sorted([(src, by_name[name]) for name, src in source_by_name.items()],
+                   key=lambda pair: (pair[1].count("|"), pair[1]))
+    source_times = {t for keys in source_keys.values() for t in keys[0]}
+    clip_start, clip_end = min(source_times), max(source_times)
+    frames = sorted(source_times | set(range(math.ceil(clip_start), math.floor(clip_end) + 1)))
+    plugs = [dst + "." + attr for _, dst in pairs for attr in _ATTRS]
+    current = cmds.currentTime(q=True)
+    connections = {plug: _connection(plug) for plug in plugs}
+    original_values = {plug: cmds.getAttr(plug) for plug in plugs}
+    original_keys = {plug: _keys(plug) for plug in plugs}
+    outside = {plug: _outside(keys, clip_start, clip_end) for plug, keys in original_keys.items()}
+    static = {}
+    for _, dst in pairs:
+        static.update(_pose_properties(dst))
 
-    if blocked or missing:
-        problems = blocked + ["Missing skeleton match: " + plug for plug in missing]
-        raise RuntimeError("Ref match to Anim: blocked or missing skeleton channels "
-                           "(no keys changed): " + "; ".join(problems[:12]))
-    if not plan:
-        raise RuntimeError("Ref match to Anim: no matching keyed channels.")
-
-    copied_nodes = set()
-    clip_start = min(keys[0][0] for _, _, keys in plan)
-    clip_end = max(keys[0][-1] for _, _, keys in plan)
-    preserved_keys, replaced_keys, copied_keys, copied_channels = 0, 0, 0, 0
-    cmds.undoInfo(openChunk=True, chunkName="Ref match to Anim")
+    # Cache source before touching REF. Sample every integer frame and every
+    # original fractional source key. Source animation remains untouched.
+    matrices, samples = [], []
+    disconnected = []
+    tolerance = 1e-4
+    max_solve_error = 0.0
+    max_bake_error = 0.0
+    max_position_error = 0.0
+    cmds.undoInfo(openChunk=True, chunkName="Ref match to Anim World Bake")
     try:
-        for src_plug, dst_plug, keys in plan:
-            src, attr = src_plug.rsplit(".", 1)
-            dst = dst_plug.rsplit(".", 1)[0]
-            existing = _keys(dst_plug)
-            expected, kept = _replace_plan(keys, existing, clip_start, clip_end)
-            first, last = keys[0][0], keys[0][-1]
-            if not cmds.copyKey(src, attribute=attr, animation="objects",
-                                time=(first, last), option="keys"):
-                raise RuntimeError("Copy failed: " + src_plug)
-            # Clear only old keys within the imported clip, without changing
-            # the clipboard or shifting any keys outside the interval.
-            if len(existing[0]) > kept:
-                cmds.cutKey(dst, attribute=attr, animation="objects",
-                            time=(clip_start, clip_end), option="keys", clear=True)
-            if not cmds.pasteKey(dst, attribute=attr, animation="objects",
-                                 time=(first,), option="merge", connect=False):
-                raise RuntimeError("Paste failed: " + dst_plug)
-            if not _same_keys(_keys(dst_plug), expected):
-                raise RuntimeError("Replaced clip key verification failed: " + dst_plug)
-            preserved_keys += kept
-            replaced_keys += len(existing[0]) - kept
-            copied_keys += len(keys[0])
-            copied_nodes.add(dst)
-            copied_channels += 1
+        for frame in frames:
+            cmds.currentTime(frame, edit=True)
+            matrices.append([_world_matrix(src) for src, _ in pairs])
+        cmds.currentTime(current, edit=True)
+        # Free REF TRS temporarily, then solve local channels against the
+        # already-matched parent. Existing curves are kept, not deleted.
+        try:
+            for plug, driver in connections.items():
+                if driver:
+                    cmds.disconnectAttr(driver, plug)
+                    disconnected.append((driver, plug))
+            for frame, goals in zip(frames, matrices):
+                cmds.currentTime(frame, edit=True)
+                values = []
+                for (_, dst), goal in zip(pairs, goals):
+                    cmds.xform(dst, ws=True, matrix=goal)
+                    # Only TRS is baked; preserve the original static basis.
+                    _restore_properties({p: static[p] for p in static if p.startswith(dst + ".")})
+                    actual = _world_matrix(dst)
+                    error = _matrix_error(actual, goal)
+                    max_solve_error = max(max_solve_error, error)
+                    if error > tolerance:
+                        raise RuntimeError("World solve failed: {} frame {} error {:.8g}".format(dst, frame, error))
+                    values.extend(cmds.getAttr(dst + "." + attr) for attr in _ATTRS)
+                samples.append(values)
+        finally:
+            # Restore the static pose and original connections before baking.
+            cmds.currentTime(current, edit=True)
+            try:
+                _restore_properties(static)
+                for plug, value in original_values.items():
+                    if not cmds.connectionInfo(plug, sourceFromDestination=True):
+                        cmds.setAttr(plug, value)
+            finally:
+                for driver, plug in disconnected:
+                    if not cmds.isConnected(driver, plug):
+                        cmds.connectAttr(driver, plug)
+
+        # Replace only the clip interval. Preserve pose keys outside it.
+        # Reuse the original anim curves whenever they still contain keys.
+        for plug in plugs:
+            if len(original_keys[plug][0]) > len(outside[plug][0]):
+                cmds.cutKey(plug, animation="objects", time=(clip_start, clip_end),
+                            option="keys", clear=True)
+        for frame, values in zip(frames, samples):
+            for plug, value in zip(plugs, values):
+                # Minimize Euler wraps at newly baked samples, without
+                # filtering the user's keys outside the animation range.
+                cmds.setKeyframe(plug, time=(frame,), value=value,
+                                 inTangentType="linear", outTangentType="linear",
+                                 minimizeRotation=plug.rsplit(".", 1)[-1] in ("rx", "ry", "rz"))
+
+        for plug in plugs:
+            if not _same_keys(_outside(_keys(plug), clip_start, clip_end), outside[plug]):
+                raise RuntimeError("Outside-clip key verification failed: " + plug)
         if _key_state(source_all) != source_all_keys:
             raise RuntimeError("Source animation changed unexpectedly.")
+        worst = None
+        for frame, goals in zip(frames, matrices):
+            cmds.currentTime(frame, edit=True)
+            for (_, dst), goal in zip(pairs, goals):
+                actual = _world_matrix(dst)
+                error = _matrix_error(actual, goal)
+                max_position_error = max(max_position_error, math.dist(actual[12:15], goal[12:15]))
+                if error > max_bake_error:
+                    max_bake_error, worst = error, (dst, frame)
+        if max_bake_error > tolerance:
+            raise RuntimeError("World bake verification failed: {} error {:.8g}".format(worst, max_bake_error))
     finally:
-        cmds.undoInfo(closeChunk=True)
+        try:
+            cmds.currentTime(current, edit=True)
+        finally:
+            cmds.undoInfo(closeChunk=True)
 
-    result = {"from": source_ns, "to": target_ns,
-              "source_channels": len(source_keys), "copied_channels": copied_channels,
-              "preserved_ref_keys": preserved_keys, "replaced_ref_keys": replaced_keys,
-              "copied_keys": copied_keys,
-              "copied_transforms": len(copied_nodes), "source_preserved": True,
-              "missing_channels": len(missing),
-              "source_skeleton_transforms": len(source),
-              "target_skeleton_transforms": len(target),
-              "ignored_source_transforms": len(source_all) - len(source),
-              "ignored_target_transforms": len(target_all) - len(target),
-              "ignored_non_skeleton_channels": ignored_channels,
-              "frame_range": [clip_start, clip_end]}
-    return result
+    return {"from": source_ns, "to": target_ns, "mode": "world_matrix_bake",
+            "matched_transforms": len(pairs), "sampled_frames": len(frames),
+            "copied_channels": len(plugs), "copied_keys": len(plugs) * len(frames),
+            "preserved_ref_keys": sum(len(keys[0]) for keys in outside.values()),
+            "source_preserved": True, "ignored_non_skeleton_channels": ignored_channels,
+            "max_solve_error": max_solve_error, "max_world_matrix_error": max_bake_error,
+            "max_position_error": max_position_error, "frame_range": [clip_start, clip_end]}
