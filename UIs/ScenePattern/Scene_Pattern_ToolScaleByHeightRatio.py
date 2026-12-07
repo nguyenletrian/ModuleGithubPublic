@@ -8,7 +8,7 @@ import textwrap
 import maya.cmds as cmds
 import NLTA_General
 
-LABEL = "Scale By Height Ratio"
+LABEL = "Measure Scale By Height Ratio"
 
 
 def DefaultSetting(path, *args):
@@ -101,9 +101,9 @@ def ApplyScale(data):
     result["actual_distance"] = actual
     result["distance_error"] = abs(actual - result["target_distance"])
     if not math.isclose(actual, result["target_distance"], rel_tol=1e-5, abs_tol=1e-6):
-        cmds.warning("Scale By Height Ratio: measured distance does not match target; "
+        cmds.warning("Measure Scale By Height Ratio: measured distance does not match target; "
                      "check the mesh's dependency on Root 2 and pose.")
-    print("[Scale By Height Ratio]", result)
+    print("[Measure Scale By Height Ratio]", result)
     return result
 
 
@@ -114,7 +114,7 @@ def Run(data, *args):
 def ExportPython(data, *args):
     record = _read(data)
     if not record:
-        cmds.warning("Scale By Height Ratio: save inputs before exporting.")
+        cmds.warning("Measure Scale By Height Ratio: save inputs before exporting.")
         return None
     functions = (_ratio_distance, _ratio_scale, _ratio_root, _ratio_vertex, CalculateScale, ApplyScale)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in functions)
