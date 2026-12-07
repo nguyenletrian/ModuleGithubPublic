@@ -215,6 +215,59 @@ def load_asset(path, namespace, prefer_reference=True):
     return namespace
 
 
+
+def load_animation_asset(path, namespace, prefer_reference=True):
+    """Load an animation FBX with its first take; keep the reference mode intact."""
+    path = ensure_file(path)
+    namespace = str(namespace).strip(":")
+    if os.path.splitext(path)[1].lower() != ".fbx":
+        return load_asset(path, namespace, prefer_reference=prefer_reference)
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", namespace):
+        raise ValueError("Invalid animation namespace: " + namespace)
+    if cmds.namespace(exists=":" + namespace):
+        raise ValueError("Animation namespace already exists: " + namespace)
+
+    if prefer_reference:
+        # A direct MEL FBXImport is an import, not a Maya file reference.
+        # Preserve the requested Reference behavior rather than converting it.
+        load_asset(path, namespace, prefer_reference=True)
+    else:
+        reset_fbx_import(quiet=True)
+        mel.eval("FBXProperty Import|IncludeGrp|Animation -v true;")
+        mel.eval("FBXImportSetMayaFrameRate -v false;")
+        quoted = path.replace(chr(92), "/").replace('"', chr(92) + '"')
+        mel.eval('FBXRead -f "{}";'.format(quoted))
+        try:
+            count = int(mel.eval("FBXGetTakeCount;"))
+        finally:
+            mel.eval("FBXClose;")
+        if count < 1:
+            raise ValueError("Animation FBX has no take: " + path)
+        mel.eval("FBXImportSetTake -ti 1;")
+        mel.eval("FBXImportFillTimeline -v true;")
+        previous = cmds.namespaceInfo(currentNamespace=True, absoluteName=True)
+        cmds.namespace(set=":")
+        try:
+            cmds.namespace(add=namespace)
+            cmds.namespace(set=":" + namespace)
+            print("[NLTA Retarget] START Animation FBX Take 1: " + path, flush=True)
+            mel.eval('FBXImport -f "{}" -t 1;'.format(quoted))
+        finally:
+            cmds.namespace(set=previous)
+
+    nodes = namespace_nodes(namespace)
+    keyed = sum(bool(cmds.keyframe(node + "." + attr, q=True, kc=True))
+                for node in nodes
+                for attr in ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz"))
+    if not keyed:
+        raise RuntimeError("No TRS keys in animation namespace {}. "
+                           "Check the FBX take and load mode; for FBX use Import."
+                           .format(namespace))
+    print("[NLTA Retarget] Animation {}: {} keyed TRS channels".format(
+        namespace, keyed), flush=True)
+    return namespace
+
+
 def load_retarget_assets(general, clip, context):
     """Load rig, rest pose and clip using their independent load modes."""
     target_ns = str(general["new_namespace"]).strip(":")
@@ -227,8 +280,8 @@ def load_retarget_assets(general, clip, context):
     if pose_path:
         load_asset(pose_path, pose_ns,
                    prefer_reference=general.get("reference_pose_load_mode") == "Reference")
-    load_asset(clip, clip_ns,
-               prefer_reference=general.get("old_animations_load_mode") == "Reference")
+    load_animation_asset(clip, clip_ns,
+                         prefer_reference=general.get("old_animations_load_mode") == "Reference")
 
     context.update({
         "source_namespace": pose_ns if pose_path else clip_ns,
