@@ -125,6 +125,7 @@ patterns = {
 
     "Scene_Pattern_ToolMatchPairs":"Tool Match Pairs",
     "Scene_Pattern_ToolMeshVertex":"Tool Mesh Vertex",
+    "Scene_Pattern_ToolScaleByHeightRatio":"Scale By Height Ratio",
 
     "Scene_Pattern_SkinJointToNearestComponent":"Skin joint to nearest component",
 
