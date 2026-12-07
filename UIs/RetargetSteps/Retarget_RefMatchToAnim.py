@@ -1,5 +1,6 @@
 """Copy Anim TRS keys to REF joints and their DAG ancestors, not mesh-only transforms."""
 import math
+from bisect import bisect_left
 
 import maya.cmds as cmds
 import NLTA_RetargetV2 as rt
@@ -54,6 +55,30 @@ def _same_keys(a, b):
                     for x, y in zip(a[0], b[0]))
             and all(math.isclose(x, y, rel_tol=0.0, abs_tol=_TOL)
                     for x, y in zip(a[1], b[1])))
+
+
+def _merge_plan(source_keys, existing_keys):
+    """Keep existing REF keys; copy contiguous runs of unoccupied source times."""
+    existing_times = existing_keys[0]
+    expected = list(zip(*existing_keys))
+    runs = []
+    current = []
+    collisions = 0
+    for time, value in zip(*source_keys):
+        i = bisect_left(existing_times, time)
+        nearby = existing_times[max(0, i - 1):i + 1]
+        if any(abs(t - time) <= _TOL for t in nearby):
+            if current:
+                runs.append((current[0], current[-1]))
+                current = []
+            collisions += 1
+            continue
+        current.append(time)
+        expected.append((time, value))
+    if current:
+        runs.append((current[0], current[-1]))
+    expected.sort(key=lambda pair: pair[0])
+    return runs, (tuple(t for t, _ in expected), tuple(v for _, v in expected)), collisions
 
 
 def Run(settings, context):
@@ -134,30 +159,38 @@ def Run(settings, context):
         raise RuntimeError("Ref match to Anim: no matching keyed channels.")
 
     copied_nodes, frames = set(), []
+    preserved_keys, collisions, copied_channels = 0, 0, 0
     cmds.undoInfo(openChunk=True, chunkName="Ref match to Anim")
     try:
         for src_plug, dst_plug, keys in plan:
             src, attr = src_plug.rsplit(".", 1)
             dst = dst_plug.rsplit(".", 1)[0]
-            if not cmds.copyKey(src, attribute=attr, animation="objects"):
-                raise RuntimeError("Copy failed: " + src_plug)
-            if not cmds.pasteKey(dst, attribute=attr, animation="objects",
-                                 option="replaceCompletely", connect=False):
-                raise RuntimeError("Paste failed: " + dst_plug)
-            if not _same_keys(_keys(dst_plug), keys):
-                raise RuntimeError("Key verification failed: " + dst_plug)
-            copied_nodes.add(dst)
+            existing = _keys(dst_plug)
+            runs, expected, overlaps = _merge_plan(keys, existing)
+            preserved_keys += len(existing[0])
+            collisions += overlaps
+            for first, last in runs:
+                if not cmds.copyKey(src, attribute=attr, animation="objects",
+                                    time=(first, last), option="keys"):
+                    raise RuntimeError("Copy failed: " + src_plug)
+                # Explicit placement prevents pasting relative to currentTime.
+                if not cmds.pasteKey(dst, attribute=attr, animation="objects",
+                                     time=(first,), option="merge", connect=False):
+                    raise RuntimeError("Paste failed: " + dst_plug)
+            if not _same_keys(_keys(dst_plug), expected):
+                raise RuntimeError("Merged key verification failed: " + dst_plug)
+            if runs:
+                copied_nodes.add(dst)
+                copied_channels += 1
             frames.extend(keys[0])
         if _key_state(source_all) != source_all_keys:
             raise RuntimeError("Source animation changed unexpectedly.")
-        cmds.playbackOptions(minTime=min(frames), maxTime=max(frames),
-                             animationStartTime=min(frames), animationEndTime=max(frames))
-        cmds.currentTime(min(frames))
     finally:
         cmds.undoInfo(closeChunk=True)
 
     result = {"from": source_ns, "to": target_ns,
-              "source_channels": len(source_keys), "copied_channels": len(plan),
+              "source_channels": len(source_keys), "copied_channels": copied_channels,
+              "preserved_ref_keys": preserved_keys, "skipped_overlapping_keys": collisions,
               "copied_transforms": len(copied_nodes), "source_preserved": True,
               "missing_channels": len(missing),
               "source_skeleton_transforms": len(source),
