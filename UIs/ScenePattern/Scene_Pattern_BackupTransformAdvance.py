@@ -7,6 +7,7 @@ from datetime import datetime
 from functools import partial
 
 import maya.cmds as cmds
+import maya.api.OpenMaya as om
 import NLTA_General, NLTA_UI
 
 ITEMS = {"items": {}, "order": []}
@@ -50,9 +51,9 @@ def _legacy_backup_path(record, folder):
 
 
 def _ref_position(ref):
-    # Transform origin or the center of selected component positions.
+    # World matrices use internal centimeters, not the scene display unit.
     if "." not in ref:
-        return cmds.xform(ref, q=True, ws=True, t=True)
+        return cmds.xform(ref, q=True, ws=True, m=True)[12:15]
     components = cmds.ls(ref, l=True, fl=True) or []
     points = []
     for component in components:
@@ -61,7 +62,9 @@ def _ref_position(ref):
             points.extend(cmds.ls(vertices, l=True, fl=True) or [])
         else:
             points.append(component)
-    positions = [cmds.pointPosition(point, w=True) for point in dict.fromkeys(points)]
+    # pointPosition returns the current UI linear unit. Convert to cm.
+    positions = [[om.MDistance.uiToInternal(value) for value in cmds.pointPosition(point, w=True)]
+                 for point in dict.fromkeys(points)]
     return [sum(position[i] for position in positions) / len(positions) for i in range(3)]
 
 
@@ -86,7 +89,7 @@ def _restore(record, saved):
     offset = bool(record.get("offset", False))
     ref_position = _ref_position(ref) if ref else None
     if ref_position is not None:
-        print("[Transform Backup Advance] Ref: {} | World Position: {} | Offset: {}".format(
+        print("[Transform Backup Advance] Ref: {} | World Position (cm): {} | Offset: {}".format(
             ref, ref_position, offset))
     # Restore parents before children; do not change the hierarchy.
     targets = sorted(((cmds.ls(obj, l=True)[0], matrix) for obj, matrix in saved.items()),
@@ -108,19 +111,27 @@ def BuildBackupTransformAdvance(records, backup_file, operation):
         items = [_backup(record) for record in records]
         # Capture every item before replacing the shared backup file.
         with open(backup_file, "w", encoding="utf-8") as writer:
-            json.dump({"version": 1, "items": items}, writer, separators=(",", ":"))
+            json.dump({"version": 2, "linear_unit": "cm", "items": items}, writer, separators=(",", ":"))
         print("[Transform Backup Advance] Backup file: " + backup_file)
         return sum(len(item["transforms"]) for item in items)
     if operation != "import":
         raise ValueError("Unknown backup operation: " + str(operation))
     if os.path.isfile(backup_file):
         with open(backup_file, encoding="utf-8") as reader:
-            items = json.load(reader)["items"]
+            payload = json.load(reader)
+        if (payload.get("version") != 2 or payload.get("linear_unit") != "cm") and any(
+                record.get("ref", "").strip() and record.get("offset", False) for record in records):
+            raise ValueError("Transform Backup Advance: old backup may contain mixed linear units. "
+                             "Export again from the original scene before Import.")
+        items = payload["items"]
         by_key = {_record_key(item): item["transforms"] for item in items}
         # Match by saved settings, not row number, so reordering is safe.
         pending = [(record, by_key[_record_key(record)]) for record in records]
     else:
-        # Older exports remain usable until the next combined Export.
+        # Legacy absolute matrices are safe; legacy reference offsets are not.
+        if any(record.get("ref", "").strip() and record.get("offset", False) for record in records):
+            raise ValueError("Transform Backup Advance: legacy reference offsets require a new Export "
+                             "from the original scene.")
         pending = []
         for record in records:
             with open(_legacy_backup_path(record, os.path.dirname(backup_file)),
@@ -144,7 +155,8 @@ def ExportPython(data, *args, operation="export"):
     script = (
         "def main():\n"
         "    import os, json, hashlib\n"
-        "    import maya.cmds as cmds\n\n"
+        "    import maya.cmds as cmds\n"
+        "    import maya.api.OpenMaya as om\n\n"
         "    # Apply the selected operation to all items.\n"
         "    BACKUP_DATA = " + repr(records) + "\n"
         "    BACKUP_FILE = " + repr(_backup_path(data)) + "\n\n"
