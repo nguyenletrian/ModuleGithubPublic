@@ -29,11 +29,10 @@ def _data_path(data):
 
 
 def _normalize(record):
-    # Old Targets were destinations; migrate them to Objects.
+    # Keep original source names; old Targets become fallback destinations.
     if "objs_backup" not in record and "ref_backup" not in record:
-        targets = record.get("targets", "").strip()
-        return {"objects": targets or record.get("objects", ""),
-                "objs_backup": record.get("objects", "") if targets else "",
+        return {"objects": record.get("objects", ""),
+                "objs_backup": record.get("targets", ""),
                 "ref": record.get("ref", ""), "ref_backup": "",
                 "offset": bool(record.get("offset", True))}
     return {"objects": record.get("objects", ""),
@@ -44,9 +43,9 @@ def _normalize(record):
 
 
 def _import_source(record):
-    # Backup fields are lookup overrides only; Export ignores them.
-    return {"objects": record["objs_backup"].strip() or record["objects"],
-            "ref": record["ref_backup"].strip() or record["ref"].strip(),
+    # Lookup the original backup by the primary names, not scene existence.
+    return {"objects": record["objects"].strip() or record["objs_backup"],
+            "ref": record["ref"].strip() or record["ref_backup"].strip(),
             "offset": record["offset"]}
 
 
@@ -108,28 +107,48 @@ def _backup(record):
 
 def _target_pairs(record, source, saved):
     objects = _objects(source)
-    targets = [name.strip() for name in record["objects"].splitlines() if name.strip()]
-    if targets:
-        if len(targets) != len(objects):
-            raise ValueError("Transform Backup Advance: Objs Backup and Objects must have the same count "
-                             "({} Objs Backup, {} Objects).".format(len(objects), len(targets)))
-        if len(set(targets)) != len(targets):
-            raise ValueError("Transform Backup Advance: duplicate import Objects.")
-    else:
-        targets = objects
-    # Pair backup names with destination names before sorting by hierarchy.
-    return [(target, saved[obj]) for obj, target in zip(objects, targets)]
+    backups = [name.strip() for name in record["objs_backup"].splitlines() if name.strip()]
+    if backups and len(backups) != len(objects):
+        raise ValueError("Transform Backup Advance: Objects and Objs Backup must have the same count "
+                         "({} Objects, {} Objs Backup).".format(len(objects), len(backups)))
+    pairs = []
+    for index, obj in enumerate(objects):
+        fallback = backups[index] if backups else ""
+        if cmds.objExists(obj):
+            target = obj
+        elif fallback and cmds.objExists(fallback):
+            target = fallback
+            print("[Transform Backup Advance] Object fallback: {} -> {}".format(obj, target))
+        else:
+            raise ValueError("Transform Backup Advance: cannot find Object {} or Objs Backup {}."
+                             .format(obj, fallback or "(empty)"))
+        nodes = cmds.ls(target, l=True) or []
+        if len(nodes) != 1:
+            raise ValueError("Transform Backup Advance: ambiguous Object: " + target)
+        pairs.append((nodes[0], saved[obj]))
+    if len({target for target, _ in pairs}) != len(pairs):
+        raise ValueError("Transform Backup Advance: duplicate resolved Objects.")
+    return pairs
 
 
 def _restore(record, pairs):
-    ref = record["ref"].strip() or record["ref_backup"].strip()
+    ref = record["ref"].strip()
+    fallback = record["ref_backup"].strip()
     offset = bool(record.get("offset", True))
+    # Evaluate the current reference after earlier items have been restored.
+    if not ref or not cmds.objExists(ref):
+        if fallback and cmds.objExists(fallback):
+            print("[Transform Backup Advance] Ref fallback: {} -> {}".format(ref or "(empty)", fallback))
+            ref = fallback
+        elif ref or fallback:
+            raise ValueError("Transform Backup Advance: cannot find Ref {} or Ref Backup {}."
+                             .format(ref or "(empty)", fallback or "(empty)"))
     ref_position = _ref_position(ref) if ref else None
     if ref_position is not None:
         print("[Transform Backup Advance] Ref: {} | World Position (cm): {} | Offset: {}".format(
             ref, ref_position, offset))
     # Restore parents before children; do not change the hierarchy.
-    targets = sorted(((cmds.ls(obj, l=True)[0], matrix) for obj, matrix in pairs),
+    targets = sorted(pairs,
                      key=lambda item: item[0].count("|"))
     for obj, matrix in targets:
         # Always evaluate the reference at restore time. Without Offset,
@@ -264,7 +283,7 @@ def Add(listUI, data, *args):
         row[key] = cmds.scrollField(wordWrap=True, h=52, text=data.get(key, ""), parent=line)
         if key == "objs_backup":
             cmds.scrollField(row[key], e=True,
-                             ann="Import only: saved source names in Objects order. Blank uses Objects.")
+                             ann="Import only: fallback names in Objects order, used when the primary object is missing.")
         picks = cmds.columnLayout(adj=True, parent=line)
         cmds.button(label="->", c=partial(NLTA_UI.PickObject, row[key]), parent=picks)
         cmds.button(label="+", c=partial(NLTA_UI.PickObjectAdd, row[key]), parent=picks)
@@ -278,7 +297,7 @@ def Add(listUI, data, *args):
     line = cmds.rowColumnLayout(nc=5, cw=[(1, 85), (2, 157), (3, 28), (4, 70), (5, 29)], parent=item)
     cmds.text(label="Ref Backup", parent=line)
     row["ref_backup"] = cmds.textField(text=data["ref_backup"],
-                                       ann="Import only: saved reference name. Blank uses Ref; if Ref is blank, use this reference.", parent=line)
+                                       ann="Import only: use this reference when Ref is missing or blank.", parent=line)
     cmds.button(label="->", c=partial(_pick_ref, row["ref_backup"]), parent=line)
     row["offset"] = cmds.checkBox(label="Offset", v=bool(data.get("offset", True)),
                                   ann="Keep the world position difference from Ref.", parent=line)
