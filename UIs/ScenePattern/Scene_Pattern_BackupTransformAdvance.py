@@ -28,6 +28,28 @@ def _data_path(data):
     return os.path.normpath(entry["path"])
 
 
+def _normalize(record):
+    # Old Targets were destinations; migrate them to Objects.
+    if "objs_backup" not in record and "ref_backup" not in record:
+        targets = record.get("targets", "").strip()
+        return {"objects": targets or record.get("objects", ""),
+                "objs_backup": record.get("objects", "") if targets else "",
+                "ref": record.get("ref", ""), "ref_backup": "",
+                "offset": bool(record.get("offset", True))}
+    return {"objects": record.get("objects", ""),
+            "objs_backup": record.get("objs_backup", ""),
+            "ref": record.get("ref", ""),
+            "ref_backup": record.get("ref_backup", ""),
+            "offset": bool(record.get("offset", True))}
+
+
+def _import_source(record):
+    # Backup fields are lookup overrides only; Export ignores them.
+    return {"objects": record["objs_backup"].strip() or record["objects"],
+            "ref": record["ref_backup"].strip() or record["ref"].strip(),
+            "offset": record["offset"]}
+
+
 def _objects(record):
     return list(dict.fromkeys(obj.strip() for obj in record.get("objects", "").splitlines()
                               if obj.strip()))
@@ -84,23 +106,23 @@ def _backup(record):
             "offset": offset, "transforms": saved}
 
 
-def _target_pairs(record, saved):
-    objects = _objects(record)
-    targets = [name.strip() for name in record.get("targets", "").splitlines() if name.strip()]
+def _target_pairs(record, source, saved):
+    objects = _objects(source)
+    targets = [name.strip() for name in record["objects"].splitlines() if name.strip()]
     if targets:
         if len(targets) != len(objects):
-            raise ValueError("Transform Backup Advance: Objects and Targets must have the same count "
-                             "({} Objects, {} Targets).".format(len(objects), len(targets)))
+            raise ValueError("Transform Backup Advance: Objs Backup and Objects must have the same count "
+                             "({} Objs Backup, {} Objects).".format(len(objects), len(targets)))
         if len(set(targets)) != len(targets):
-            raise ValueError("Transform Backup Advance: duplicate Targets.")
+            raise ValueError("Transform Backup Advance: duplicate import Objects.")
     else:
         targets = objects
-    # Pair by the order in the Objects and Targets fields, not JSON key order.
+    # Pair backup names with destination names before sorting by hierarchy.
     return [(target, saved[obj]) for obj, target in zip(objects, targets)]
 
 
 def _restore(record, pairs):
-    ref = record.get("ref", "").strip()
+    ref = record["ref"].strip() or record["ref_backup"].strip()
     offset = bool(record.get("offset", True))
     ref_position = _ref_position(ref) if ref else None
     if ref_position is not None:
@@ -121,9 +143,9 @@ def _restore(record, pairs):
 
 
 def BuildBackupTransformAdvance(records, backup_file, operation):
-    records = [record for record in records if _objects(record)]
+    records = [_normalize(record) for record in records]
     if operation == "export":
-        items = [_backup(record) for record in records]
+        items = [_backup(record) for record in records if _objects(record)]
         # Capture every item before replacing the shared backup file.
         with open(backup_file, "w", encoding="utf-8") as writer:
             json.dump({"version": 2, "linear_unit": "cm", "items": items}, writer, separators=(",", ":"))
@@ -131,29 +153,31 @@ def BuildBackupTransformAdvance(records, backup_file, operation):
         return sum(len(item["transforms"]) for item in items)
     if operation != "import":
         raise ValueError("Unknown backup operation: " + str(operation))
+    sources = [(record, _import_source(record)) for record in records]
+    sources = [(record, source) for record, source in sources if _objects(source)]
     if os.path.isfile(backup_file):
         with open(backup_file, encoding="utf-8") as reader:
             payload = json.load(reader)
         if (payload.get("version") != 2 or payload.get("linear_unit") != "cm") and any(
-                record.get("ref", "").strip() and record.get("offset", True) for record in records):
+                source["ref"].strip() and source["offset"] for _, source in sources):
             raise ValueError("Transform Backup Advance: old backup may contain mixed linear units. "
                              "Export again from the original scene before Import.")
         items = payload["items"]
         by_key = {_record_key(item): item["transforms"] for item in items}
         # Match by saved settings, not row number, so reordering is safe.
-        pending = [(record, by_key[_record_key(record)]) for record in records]
+        pending = [(record, source, by_key[_record_key(source)]) for record, source in sources]
     else:
         # Legacy absolute matrices are safe; legacy reference offsets are not.
-        if any(record.get("ref", "").strip() and record.get("offset", True) for record in records):
+        if any(source["ref"].strip() and source["offset"] for _, source in sources):
             raise ValueError("Transform Backup Advance: legacy reference offsets require a new Export "
                              "from the original scene.")
         pending = []
-        for record in records:
-            with open(_legacy_backup_path(record, os.path.dirname(backup_file)),
+        for record, source in sources:
+            with open(_legacy_backup_path(source, os.path.dirname(backup_file)),
                       encoding="utf-8") as reader:
-                pending.append((record, json.load(reader)))
+                pending.append((record, source, json.load(reader)))
     # Validate all positional mappings before restoring any item.
-    mapped = [(record, _target_pairs(record, saved)) for record, saved in pending]
+    mapped = [(record, _target_pairs(record, source, saved)) for record, source, saved in pending]
     return sum(_restore(record, pairs) for record, pairs in mapped)
 
 
@@ -164,9 +188,8 @@ def Run(data, *args):
 
 def ExportPython(data, *args, operation="export"):
     path = _data_path(data)
-    records = [{key: row[key] for key in ("objects", "targets", "ref", "offset") if key in row}
-               for row in NLTA_General.readJsonFile(path) or []]
-    helpers = (_objects, _record_key, _legacy_backup_path, _ref_position, _backup, _target_pairs, _restore, BuildBackupTransformAdvance)
+    records = [_normalize(row) for row in NLTA_General.readJsonFile(path) or []]
+    helpers = (_normalize, _import_source, _objects, _record_key, _legacy_backup_path, _ref_position, _backup, _target_pairs, _restore, BuildBackupTransformAdvance)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in helpers)
     source = "\n".join("    " + line if line else "" for line in source.splitlines())
     script = (
@@ -195,8 +218,9 @@ def OpenExportFolder(data, *args):
 
 def _row_data(row):
     return {"objects": cmds.scrollField(row["objects"], q=True, text=True),
-            "targets": cmds.scrollField(row["targets"], q=True, text=True),
+            "objs_backup": cmds.scrollField(row["objs_backup"], q=True, text=True),
             "ref": cmds.textField(row["ref"], q=True, text=True).strip(),
+            "ref_backup": cmds.textField(row["ref_backup"], q=True, text=True).strip(),
             "offset": cmds.checkBox(row["offset"], q=True, v=True)}
 
 
@@ -231,24 +255,31 @@ def _pick_ref(field, *args):
 
 
 def Add(listUI, data, *args):
+    data = _normalize(data)
     row = {}
     item = cmds.columnLayout(adj=True, parent=listUI, bgc=(0.15, 0.15, 0.15))
-    for key, label in (("objects", "Objects"), ("targets", "Targets")):
-        line = cmds.rowColumnLayout(nc=3, cw=[(1, 65), (2, 272), (3, 32)], parent=item)
+    for key, label in (("objects", "Objects"), ("objs_backup", "Objs Backup")):
+        line = cmds.rowColumnLayout(nc=3, cw=[(1, 85), (2, 252), (3, 32)], parent=item)
         cmds.text(label=label, parent=line)
         row[key] = cmds.scrollField(wordWrap=True, h=52, text=data.get(key, ""), parent=line)
-        if key == "targets":
+        if key == "objs_backup":
             cmds.scrollField(row[key], e=True,
-                             ann="Optional. Restore to these objects in the same order as Objects.")
+                             ann="Import only: saved source names in Objects order. Blank uses Objects.")
         picks = cmds.columnLayout(adj=True, parent=line)
         cmds.button(label="->", c=partial(NLTA_UI.PickObject, row[key]), parent=picks)
         cmds.button(label="+", c=partial(NLTA_UI.PickObjectAdd, row[key]), parent=picks)
 
-    line = cmds.rowColumnLayout(nc=5, cw=[(1, 40), (2, 202), (3, 28), (4, 70), (5, 29)], parent=item)
+    line = cmds.rowColumnLayout(nc=3, cw=[(1, 85), (2, 252), (3, 32)], parent=item)
     cmds.text(label="Ref", parent=line)
-    row["ref"] = cmds.textField(text=data.get("ref", ""),
-                                ann="Transform, joint, vertex, edge, face, CV or other point component.", parent=line)
+    row["ref"] = cmds.textField(text=data["ref"],
+                                ann="Export reference / current Import reference. Transform or component.", parent=line)
     cmds.button(label="->", c=partial(_pick_ref, row["ref"]), parent=line)
+
+    line = cmds.rowColumnLayout(nc=5, cw=[(1, 85), (2, 157), (3, 28), (4, 70), (5, 29)], parent=item)
+    cmds.text(label="Ref Backup", parent=line)
+    row["ref_backup"] = cmds.textField(text=data["ref_backup"],
+                                       ann="Import only: saved reference name. Blank uses Ref; if Ref is blank, use this reference.", parent=line)
+    cmds.button(label="->", c=partial(_pick_ref, row["ref_backup"]), parent=line)
     row["offset"] = cmds.checkBox(label="Offset", v=bool(data.get("offset", True)),
                                   ann="Keep the world position difference from Ref.", parent=line)
 
