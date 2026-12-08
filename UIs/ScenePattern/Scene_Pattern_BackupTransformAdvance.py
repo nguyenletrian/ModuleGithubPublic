@@ -41,11 +41,11 @@ def _backup_path(data):
 
 def _record_key(record):
     return (tuple(sorted(_objects(record))), record.get("ref", "").strip(),
-            bool(record.get("offset", False)))
+            bool(record.get("offset", True)))
 
 
 def _legacy_backup_path(record, folder):
-    key = [sorted(_objects(record)), record.get("ref", "").strip(), bool(record.get("offset", False))]
+    key = [sorted(_objects(record)), record.get("ref", "").strip(), bool(record.get("offset", True))]
     file_id = hashlib.sha1(json.dumps(key, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
     return os.path.join(folder, file_id + "_transform_advance.json")
 
@@ -70,7 +70,7 @@ def _ref_position(ref):
 
 def _backup(record):
     ref = record.get("ref", "").strip()
-    offset = bool(record.get("offset", False))
+    offset = bool(record.get("offset", True))
     ref_position = _ref_position(ref) if ref else None
     saved = {}
     for obj in _objects(record):
@@ -86,7 +86,7 @@ def _backup(record):
 
 def _restore(record, saved):
     ref = record.get("ref", "").strip()
-    offset = bool(record.get("offset", False))
+    offset = bool(record.get("offset", True))
     ref_position = _ref_position(ref) if ref else None
     if ref_position is not None:
         print("[Transform Backup Advance] Ref: {} | World Position (cm): {} | Offset: {}".format(
@@ -120,7 +120,7 @@ def BuildBackupTransformAdvance(records, backup_file, operation):
         with open(backup_file, encoding="utf-8") as reader:
             payload = json.load(reader)
         if (payload.get("version") != 2 or payload.get("linear_unit") != "cm") and any(
-                record.get("ref", "").strip() and record.get("offset", False) for record in records):
+                record.get("ref", "").strip() and record.get("offset", True) for record in records):
             raise ValueError("Transform Backup Advance: old backup may contain mixed linear units. "
                              "Export again from the original scene before Import.")
         items = payload["items"]
@@ -129,7 +129,7 @@ def BuildBackupTransformAdvance(records, backup_file, operation):
         pending = [(record, by_key[_record_key(record)]) for record in records]
     else:
         # Legacy absolute matrices are safe; legacy reference offsets are not.
-        if any(record.get("ref", "").strip() and record.get("offset", False) for record in records):
+        if any(record.get("ref", "").strip() and record.get("offset", True) for record in records):
             raise ValueError("Transform Backup Advance: legacy reference offsets require a new Export "
                              "from the original scene.")
         pending = []
@@ -227,7 +227,7 @@ def Add(listUI, data, *args):
     row["ref"] = cmds.textField(text=data.get("ref", ""),
                                 ann="Transform, joint, vertex, edge, face, CV or other point component.", parent=line)
     cmds.button(label="->", c=partial(_pick_ref, row["ref"]), parent=line)
-    row["offset"] = cmds.checkBox(label="Offset", v=bool(data.get("offset", False)),
+    row["offset"] = cmds.checkBox(label="Offset", v=bool(data.get("offset", True)),
                                   ann="Keep the world position difference from Ref.", parent=line)
 
     def remove(*unused):
