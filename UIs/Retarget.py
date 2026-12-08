@@ -1579,6 +1579,198 @@ class RetargetCardContainer(QtWidgets.QWidget):
         _safe(lambda: _drop_step(identifier, slot, group))
 
 
+_PAIR_DRAG_MIME = "application/x-nlta-retarget-pair"
+_MAPPING_DRAG_MIME = "application/x-nlta-retarget-mapping-pair"
+
+
+def _pair_drop_index(old, slot):
+    """Convert a boundary in the original list to an index after removal."""
+    return slot - 1 if slot > old else slot
+
+
+class RetargetPairDragHandle(RetargetDragHandle):
+    """Drag a single pair, restricted to the list that owns it."""
+
+    def __init__(self, owner, row, parent):
+        super(RetargetPairDragHandle, self).__init__(uuid.uuid4().hex, parent)
+        self.owner = owner
+        self.row = row
+        self.setFixedSize(18, 28)
+        self.setToolTip("Drag to reorder this pair within this module")
+
+    def mouseMoveEvent(self, event):
+        if (self.press_position is None or
+                not event.buttons() & QtCore.Qt.LeftButton):
+            return
+        if (event.pos() - self.press_position).manhattanLength() < QtWidgets.QApplication.startDragDistance():
+            return
+        self.press_position = None
+        drag = QtGui.QDrag(self)
+        mime = QtCore.QMimeData()
+        mime.setData(_PAIR_DRAG_MIME, self.identifier.encode("utf-8"))
+        drag.setMimeData(mime)
+        preview = self.parentWidget().grab()
+        if not preview.isNull():
+            drag.setPixmap(preview)
+            drag.setHotSpot(QtCore.QPoint(8, min(14, preview.height() // 2)))
+        try:
+            execute = getattr(drag, "exec", None) or drag.exec_
+            execute(QtCore.Qt.MoveAction)
+        finally:
+            self.setCursor(QtCore.Qt.OpenHandCursor)
+            self.owner._clear_drag()
+
+
+class RetargetPairContainer(RetargetCardContainer):
+    """Flat, same-module pair drops, independent of module-card drag/drop."""
+
+    def __init__(self, card):
+        # Find the containing scroll area for edge scrolling in long lists.
+        ancestor = card.parentWidget()
+        while ancestor is not None and not isinstance(ancestor, QtWidgets.QScrollArea):
+            ancestor = ancestor.parentWidget()
+        super(RetargetPairContainer, self).__init__(ancestor)
+        self.card = card
+        self.setAcceptDrops(True)
+
+    def _accept_source(self, event):
+        source = event.source()
+        return (event.mimeData().hasFormat(_PAIR_DRAG_MIME)
+                and isinstance(source, RetargetPairDragHandle)
+                and source.owner is self
+                and any(row is source.row for row in self.card.rotate_pair_rows))
+
+    def _slot(self, y, x=0, identifier=None):
+        rows = self.card.rotate_pair_rows
+        for index, row in enumerate(rows):
+            rect = row["frame"].geometry()
+            if y < rect.center().y():
+                return index, rect.top() - 2, ""
+        return len(rows), rows[-1]["frame"].geometry().bottom() + 2 if rows else 0, ""
+
+    def _auto_scroll(self):
+        # The card may have been constructed before insertion into the scroll area.
+        if self.scroll_area is None:
+            ancestor = self.parentWidget()
+            while ancestor is not None and not isinstance(ancestor, QtWidgets.QScrollArea):
+                ancestor = ancestor.parentWidget()
+            self.scroll_area = ancestor
+        if self.scroll_area is not None:
+            super(RetargetPairContainer, self)._auto_scroll()
+
+    def dropEvent(self, event):
+        accepted = self._accept_source(event)
+        self._clear_drag()
+        if not accepted:
+            event.ignore()
+            return
+        row = event.source().row
+        slot, _, _ = self._slot(self._event_pos(event).y())
+        event.setDropAction(QtCore.Qt.MoveAction)
+        event.accept()
+        _safe(lambda: self.card._move_rotate_pair_row(row, slot))
+
+
+class RetargetMappingTree(QtWidgets.QTreeWidget):
+    """Reorder flat mapping rows without allowing nested or cross-module drops."""
+
+    def __init__(self, parent=None):
+        super(RetargetMappingTree, self).__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(QtCore.Qt.MoveAction)
+        self.setSortingEnabled(False)
+        self._drag_item = None
+        self._indicator = QtWidgets.QFrame(self.viewport())
+        self._indicator.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents, True)
+        self._indicator.setStyleSheet("background-color: #58a6ff; border: none;")
+        self._indicator.hide()
+        self.setDropIndicatorShown(False)
+
+    def startDrag(self, supported_actions):
+        item = self.currentItem()
+        if item is None or self.indexOfTopLevelItem(item) < 0:
+            return
+        self._drag_item = item
+        drag = QtGui.QDrag(self)
+        mime = QtCore.QMimeData()
+        mime.setData(_MAPPING_DRAG_MIME, b"mapping")
+        drag.setMimeData(mime)
+        try:
+            execute = getattr(drag, "exec", None) or drag.exec_
+            execute(QtCore.Qt.MoveAction)
+        finally:
+            self._drag_item = None
+            self._indicator.hide()
+
+    def _accept_source(self, event):
+        return (event.source() is self and self._drag_item is not None
+                and event.mimeData().hasFormat(_MAPPING_DRAG_MIME))
+
+    def _slot(self, event):
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        item = self.itemAt(pos)
+        if item is not None:
+            rect = self.visualItemRect(item)
+            index = self.indexOfTopLevelItem(item)
+            if pos.y() < rect.center().y():
+                return index, rect.top()
+            return index + 1, rect.bottom() + 1
+        first = self.topLevelItem(0)
+        if first is not None and pos.y() < self.visualItemRect(first).top():
+            return 0, self.visualItemRect(first).top()
+        last = self.topLevelItem(self.topLevelItemCount() - 1)
+        return self.topLevelItemCount(), self.visualItemRect(last).bottom() + 1 if last else 0
+
+    def dragEnterEvent(self, event):
+        self.dragMoveEvent(event)
+
+    def dragMoveEvent(self, event):
+        if not self._accept_source(event):
+            self._indicator.hide()
+            event.ignore()
+            return
+        pos = event.position().toPoint() if hasattr(event, "position") else event.pos()
+        bar = self.verticalScrollBar()
+        if pos.y() < 18:
+            bar.setValue(bar.value() - 1)
+        elif pos.y() >= self.viewport().height() - 18:
+            bar.setValue(bar.value() + 1)
+        _, line_y = self._slot(event)
+        viewport = self.viewport()
+        self._indicator.setGeometry(1, max(0, min(line_y, viewport.height() - 2)),
+                                    max(1, viewport.width() - 2), 2)
+        self._indicator.raise_()
+        self._indicator.show()
+        event.setDropAction(QtCore.Qt.MoveAction)
+        event.accept()
+
+    def dragLeaveEvent(self, event):
+        self._indicator.hide()
+        event.accept()
+
+    def dropEvent(self, event):
+        self._indicator.hide()
+        if not self._accept_source(event):
+            event.ignore()
+            return
+        old = self.indexOfTopLevelItem(self._drag_item)
+        if old < 0:
+            event.ignore()
+            return
+        slot, _ = self._slot(event)
+        index = _pair_drop_index(old, slot)
+        if index != old:
+            item = self.takeTopLevelItem(old)
+            self.insertTopLevelItem(index, item)
+            self.setCurrentItem(item)
+            _queue_save()
+        event.setDropAction(QtCore.Qt.MoveAction)
+        event.accept()
+
+
 class RetargetCard(QtWidgets.QFrame):
     """One collapsible submodule with local order arrows and inline settings."""
 
@@ -2656,11 +2848,13 @@ class RetargetCard(QtWidgets.QFrame):
                 label = QtWidgets.QLabel("Root to End | Last Control = IK Goal | Control Bend Plane | Rotation Only")
                 label.setWordWrap(True)
                 parent.addWidget(label)
-        self.rotate_pair_layout = QtWidgets.QVBoxLayout()
+        self.rotate_pair_container = RetargetPairContainer(self)
+        self.rotate_pair_layout = QtWidgets.QVBoxLayout(self.rotate_pair_container)
+        self.rotate_pair_layout.setContentsMargins(0, 0, 0, 0)
         self.rotate_pair_layout.setSpacing(5)
         for item in pairs if isinstance(pairs, list) else []:
             self._add_rotate_pair_row(item)
-        parent.addLayout(self.rotate_pair_layout)
+        parent.addWidget(self.rotate_pair_container)
         add = QtWidgets.QPushButton("+ Add Pair")
         add.clicked.connect(
             lambda checked=False: self._add_rotate_pair_row())
@@ -2781,15 +2975,20 @@ class RetargetCard(QtWidgets.QFrame):
         constraint = self.kind in ("Constraint", "Connect")
         data = _module(self.kind).PairData(
             data if isinstance(data, dict) else {})
-        frame = QtWidgets.QFrame(self.details)
+        frame = QtWidgets.QFrame(self.rotate_pair_container)
         frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
         if constraint:
             frame.setObjectName("ConstraintPairRow")
-        content = QtWidgets.QVBoxLayout(frame)
-        content.setContentsMargins(4, 3, 4, 3)
-        content.setSpacing(3)
-
+        outer = QtWidgets.QHBoxLayout(frame)
+        outer.setContentsMargins(3, 3, 4, 3)
+        outer.setSpacing(3)
         row = {"frame": frame}
+        grip = RetargetPairDragHandle(self.rotate_pair_container, row, frame)
+        outer.addWidget(grip, 0, QtCore.Qt.AlignTop)
+        content = QtWidgets.QVBoxLayout()
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(3)
+        outer.addLayout(content, 1)
         if vector:
             header = QtWidgets.QHBoxLayout()
             title = QtWidgets.QLabel()
@@ -2913,6 +3112,24 @@ class RetargetCard(QtWidgets.QFrame):
         self.rotate_pair_layout.addWidget(frame)
         self._number_rotate_pairs()
         _queue_save()
+
+    def _move_rotate_pair_row(self, row, slot):
+        rows = self.rotate_pair_rows
+        old = next((i for i, item in enumerate(rows) if item is row), None)
+        if old is None:
+            return
+        index = _pair_drop_index(old, max(0, min(slot, len(rows))))
+        if index == old:
+            return
+        # Preserve the list object stored in self.widgets and move live editors.
+        rows.insert(index, rows.pop(old))
+        frame = row["frame"]
+        self.rotate_pair_layout.removeWidget(frame)
+        self.rotate_pair_layout.insertWidget(index, frame)
+        self._number_rotate_pairs()
+        _queue_save()
+        _status("{}: Pair moved {} -> {}. Click Save to keep it.".format(
+            self.kind, old + 1, index + 1))
 
     def _remove_rotate_pair_row(self, row):
         self.rotate_pair_rows.remove(row)
@@ -3061,8 +3278,8 @@ class RetargetCard(QtWidgets.QFrame):
 
     def _make_mapping(self, parent, pairs):
         parent.addWidget(QtWidgets.QLabel(
-            "Mapping pairs  |  double-click names to edit; T = translation"))
-        self.pairs_tree = QtWidgets.QTreeWidget()
+            "Mapping pairs  |  drag to reorder; double-click to edit; T = translation"))
+        self.pairs_tree = RetargetMappingTree()
         self.pairs_tree.setObjectName("RetargetMappingPairs")
         self.pairs_tree.setHeaderLabels(["Old Source", "New Driven", "T"])
         self.pairs_tree.setRootIsDecorated(False)
