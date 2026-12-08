@@ -84,7 +84,22 @@ def _backup(record):
             "offset": offset, "transforms": saved}
 
 
-def _restore(record, saved):
+def _target_pairs(record, saved):
+    objects = _objects(record)
+    targets = [name.strip() for name in record.get("targets", "").splitlines() if name.strip()]
+    if targets:
+        if len(targets) != len(objects):
+            raise ValueError("Transform Backup Advance: Objects and Targets must have the same count "
+                             "({} Objects, {} Targets).".format(len(objects), len(targets)))
+        if len(set(targets)) != len(targets):
+            raise ValueError("Transform Backup Advance: duplicate Targets.")
+    else:
+        targets = objects
+    # Pair by the order in the Objects and Targets fields, not JSON key order.
+    return [(target, saved[obj]) for obj, target in zip(objects, targets)]
+
+
+def _restore(record, pairs):
     ref = record.get("ref", "").strip()
     offset = bool(record.get("offset", True))
     ref_position = _ref_position(ref) if ref else None
@@ -92,7 +107,7 @@ def _restore(record, saved):
         print("[Transform Backup Advance] Ref: {} | World Position (cm): {} | Offset: {}".format(
             ref, ref_position, offset))
     # Restore parents before children; do not change the hierarchy.
-    targets = sorted(((cmds.ls(obj, l=True)[0], matrix) for obj, matrix in saved.items()),
+    targets = sorted(((cmds.ls(obj, l=True)[0], matrix) for obj, matrix in pairs),
                      key=lambda item: item[0].count("|"))
     for obj, matrix in targets:
         # Always evaluate the reference at restore time. Without Offset,
@@ -137,7 +152,9 @@ def BuildBackupTransformAdvance(records, backup_file, operation):
             with open(_legacy_backup_path(record, os.path.dirname(backup_file)),
                       encoding="utf-8") as reader:
                 pending.append((record, json.load(reader)))
-    return sum(_restore(record, saved) for record, saved in pending)
+    # Validate all positional mappings before restoring any item.
+    mapped = [(record, _target_pairs(record, saved)) for record, saved in pending]
+    return sum(_restore(record, pairs) for record, pairs in mapped)
 
 
 def Run(data, *args):
@@ -147,9 +164,9 @@ def Run(data, *args):
 
 def ExportPython(data, *args, operation="export"):
     path = _data_path(data)
-    records = [{key: row[key] for key in ("objects", "ref", "offset") if key in row}
+    records = [{key: row[key] for key in ("objects", "targets", "ref", "offset") if key in row}
                for row in NLTA_General.readJsonFile(path) or []]
-    helpers = (_objects, _record_key, _legacy_backup_path, _ref_position, _backup, _restore, BuildBackupTransformAdvance)
+    helpers = (_objects, _record_key, _legacy_backup_path, _ref_position, _backup, _target_pairs, _restore, BuildBackupTransformAdvance)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in helpers)
     source = "\n".join("    " + line if line else "" for line in source.splitlines())
     script = (
@@ -178,6 +195,7 @@ def OpenExportFolder(data, *args):
 
 def _row_data(row):
     return {"objects": cmds.scrollField(row["objects"], q=True, text=True),
+            "targets": cmds.scrollField(row["targets"], q=True, text=True),
             "ref": cmds.textField(row["ref"], q=True, text=True).strip(),
             "offset": cmds.checkBox(row["offset"], q=True, v=True)}
 
@@ -215,12 +233,16 @@ def _pick_ref(field, *args):
 def Add(listUI, data, *args):
     row = {}
     item = cmds.columnLayout(adj=True, parent=listUI, bgc=(0.15, 0.15, 0.15))
-    line = cmds.rowColumnLayout(nc=3, cw=[(1, 65), (2, 272), (3, 32)], parent=item)
-    cmds.text(label="Objects", parent=line)
-    row["objects"] = cmds.scrollField(wordWrap=True, h=52, text=data.get("objects", ""), parent=line)
-    picks = cmds.columnLayout(adj=True, parent=line)
-    cmds.button(label="->", c=partial(NLTA_UI.PickObject, row["objects"]), parent=picks)
-    cmds.button(label="+", c=partial(NLTA_UI.PickObjectAdd, row["objects"]), parent=picks)
+    for key, label in (("objects", "Objects"), ("targets", "Targets")):
+        line = cmds.rowColumnLayout(nc=3, cw=[(1, 65), (2, 272), (3, 32)], parent=item)
+        cmds.text(label=label, parent=line)
+        row[key] = cmds.scrollField(wordWrap=True, h=52, text=data.get(key, ""), parent=line)
+        if key == "targets":
+            cmds.scrollField(row[key], e=True,
+                             ann="Optional. Restore to these objects in the same order as Objects.")
+        picks = cmds.columnLayout(adj=True, parent=line)
+        cmds.button(label="->", c=partial(NLTA_UI.PickObject, row[key]), parent=picks)
+        cmds.button(label="+", c=partial(NLTA_UI.PickObjectAdd, row[key]), parent=picks)
 
     line = cmds.rowColumnLayout(nc=5, cw=[(1, 40), (2, 202), (3, 28), (4, 70), (5, 29)], parent=item)
     cmds.text(label="Ref", parent=line)
