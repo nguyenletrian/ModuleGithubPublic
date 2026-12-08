@@ -66,6 +66,7 @@ patterns = {
 
 
     "Scene_Pattern_BackupTransform":"Back Transform",
+    "Scene_Pattern_BackupTransformAdvance":"Transform Backup Advance",
     "Scene_Pattern_BackupAnimation":"Back Animation",
 
     "Scene_Pattern_BSSequenceFromObjKeys":"BS Sequel from obj keys",
