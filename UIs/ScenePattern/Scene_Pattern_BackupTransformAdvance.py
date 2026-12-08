@@ -84,13 +84,20 @@ def _backup(record):
 def _restore(record, saved):
     ref = record.get("ref", "").strip()
     offset = bool(record.get("offset", False))
-    ref_position = _ref_position(ref) if ref and offset else None
+    ref_position = _ref_position(ref) if ref else None
+    if ref_position is not None:
+        print("[Transform Backup Advance] Ref: {} | World Position: {} | Offset: {}".format(
+            ref, ref_position, offset))
     # Restore parents before children; do not change the hierarchy.
     targets = sorted(((cmds.ls(obj, l=True)[0], matrix) for obj, matrix in saved.items()),
                      key=lambda item: item[0].count("|"))
     for obj, matrix in targets:
+        # Always evaluate the reference at restore time. Without Offset,
+        # snap to the current reference; with Offset, add the saved world delta.
+        matrix = list(matrix)
         if ref_position is not None:
-            matrix[12:15] = [ref_position[i] + matrix[12 + i] for i in range(3)]
+            matrix[12:15] = ([ref_position[i] + matrix[12 + i] for i in range(3)]
+                             if offset else list(ref_position))
         cmds.xform(obj, ws=True, m=matrix)
     return len(targets)
 
