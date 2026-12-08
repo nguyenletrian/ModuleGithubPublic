@@ -32,7 +32,18 @@ def _objects(record):
                               if obj.strip()))
 
 
-def _backup_path(record, folder):
+def _backup_path(data):
+    # One stable backup file per Scene Pattern instance.
+    return os.path.join(data["sceneDataPath"],
+                        "TransformBackupAdvance_" + str(data["id"]) + ".json")
+
+
+def _record_key(record):
+    return (tuple(sorted(_objects(record))), record.get("ref", "").strip(),
+            bool(record.get("offset", False)))
+
+
+def _legacy_backup_path(record, folder):
     key = [sorted(_objects(record)), record.get("ref", "").strip(), bool(record.get("offset", False))]
     file_id = hashlib.sha1(json.dumps(key, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
     return os.path.join(folder, file_id + "_transform_advance.json")
@@ -54,7 +65,7 @@ def _ref_position(ref):
     return [sum(position[i] for position in positions) / len(positions) for i in range(3)]
 
 
-def _backup(record, folder):
+def _backup(record):
     ref = record.get("ref", "").strip()
     offset = bool(record.get("offset", False))
     ref_position = _ref_position(ref) if ref else None
@@ -66,16 +77,13 @@ def _backup(record, folder):
             matrix[12:15] = ([matrix[12 + i] - ref_position[i] for i in range(3)]
                              if offset else list(ref_position))
         saved[obj] = matrix
-    with open(_backup_path(record, folder), "w", encoding="utf-8") as writer:
-        json.dump(saved, writer, separators=(",", ":"))
-    return len(saved)
+    return {"objects": record.get("objects", ""), "ref": ref,
+            "offset": offset, "transforms": saved}
 
 
-def _restore(record, folder):
+def _restore(record, saved):
     ref = record.get("ref", "").strip()
     offset = bool(record.get("offset", False))
-    with open(_backup_path(record, folder), encoding="utf-8") as reader:
-        saved = json.load(reader)
     ref_position = _ref_position(ref) if ref and offset else None
     # Restore parents before children; do not change the hierarchy.
     targets = sorted(((cmds.ls(obj, l=True)[0], matrix) for obj, matrix in saved.items()),
@@ -87,9 +95,31 @@ def _restore(record, folder):
     return len(targets)
 
 
-def BuildBackupTransformAdvance(records, folder, operation):
-    action = {"export": _backup, "import": _restore}[operation]
-    return sum(action(record, folder) for record in records if _objects(record))
+def BuildBackupTransformAdvance(records, backup_file, operation):
+    records = [record for record in records if _objects(record)]
+    if operation == "export":
+        items = [_backup(record) for record in records]
+        # Capture every item before replacing the shared backup file.
+        with open(backup_file, "w", encoding="utf-8") as writer:
+            json.dump({"version": 1, "items": items}, writer, separators=(",", ":"))
+        print("[Transform Backup Advance] Backup file: " + backup_file)
+        return sum(len(item["transforms"]) for item in items)
+    if operation != "import":
+        raise ValueError("Unknown backup operation: " + str(operation))
+    if os.path.isfile(backup_file):
+        with open(backup_file, encoding="utf-8") as reader:
+            items = json.load(reader)["items"]
+        by_key = {_record_key(item): item["transforms"] for item in items}
+        # Match by saved settings, not row number, so reordering is safe.
+        pending = [(record, by_key[_record_key(record)]) for record in records]
+    else:
+        # Older exports remain usable until the next combined Export.
+        pending = []
+        for record in records:
+            with open(_legacy_backup_path(record, os.path.dirname(backup_file)),
+                      encoding="utf-8") as reader:
+                pending.append((record, json.load(reader)))
+    return sum(_restore(record, saved) for record, saved in pending)
 
 
 def Run(data, *args):
@@ -101,7 +131,7 @@ def ExportPython(data, *args, operation="export"):
     path = _data_path(data)
     records = [{key: row[key] for key in ("objects", "ref", "offset") if key in row}
                for row in NLTA_General.readJsonFile(path) or []]
-    helpers = (_objects, _backup_path, _ref_position, _backup, _restore, BuildBackupTransformAdvance)
+    helpers = (_objects, _record_key, _legacy_backup_path, _ref_position, _backup, _restore, BuildBackupTransformAdvance)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in helpers)
     source = "\n".join("    " + line if line else "" for line in source.splitlines())
     script = (
@@ -110,9 +140,9 @@ def ExportPython(data, *args, operation="export"):
         "    import maya.cmds as cmds\n\n"
         "    # Apply the selected operation to all items.\n"
         "    BACKUP_DATA = " + repr(records) + "\n"
-        "    BACKUP_FOLDER = " + repr(data["sceneDataPath"]) + "\n\n"
+        "    BACKUP_FILE = " + repr(_backup_path(data)) + "\n\n"
         + source + "\n\n"
-        + "    BuildBackupTransformAdvance(BACKUP_DATA, BACKUP_FOLDER, " + repr(operation) + ")\n\n"
+        + "    BuildBackupTransformAdvance(BACKUP_DATA, BACKUP_FILE, " + repr(operation) + ")\n\n"
         + 'if __name__ == "__main__":\n    main()\n'
     )
     filename = "Python_" + os.path.splitext(os.path.basename(__file__))[0] + ("_Import.py" if operation == "import" else ".py")
@@ -124,7 +154,7 @@ def ExportPython(data, *args, operation="export"):
 
 
 def OpenExportFolder(data, *args):
-    os.startfile(os.path.dirname(_data_path(data)))
+    os.startfile(data["sceneDataPath"])
 
 
 def _row_data(row):
@@ -142,7 +172,7 @@ def Save(data, *args):
 
 
 def _apply_all(data, operation, *args):
-    count = BuildBackupTransformAdvance(_live_records(), data["sceneDataPath"], operation)
+    count = BuildBackupTransformAdvance(_live_records(), _backup_path(data), operation)
     print("[Transform Backup Advance] {}: {} objects.".format(operation.title(), count))
     return count
 
