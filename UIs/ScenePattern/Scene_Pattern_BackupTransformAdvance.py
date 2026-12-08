@@ -39,10 +39,26 @@ def _backup_path(record, folder):
     return os.path.join(folder, file_id + "_transform_advance.json")
 
 
+def _ref_position(ref):
+    # Transform origin or the center of selected component positions.
+    if "." not in ref:
+        return cmds.xform(ref, q=True, ws=True, t=True)
+    components = cmds.ls(ref, l=True, fl=True) or []
+    points = []
+    for component in components:
+        if ".e[" in component or ".f[" in component:
+            vertices = cmds.polyListComponentConversion(component, tv=True)
+            points.extend(cmds.ls(vertices, l=True, fl=True) or [])
+        else:
+            points.append(component)
+    positions = [cmds.pointPosition(point, w=True) for point in dict.fromkeys(points)]
+    return [sum(position[i] for position in positions) / len(positions) for i in range(3)]
+
+
 def _backup(record, folder):
     ref = record.get("ref", "").strip()
     offset = bool(record.get("offset", False))
-    ref_position = cmds.xform(ref, q=True, ws=True, t=True) if ref else None
+    ref_position = _ref_position(ref) if ref else None
     saved = {}
     for obj in _objects(record):
         matrix = cmds.xform(obj, q=True, ws=True, m=True)
@@ -61,7 +77,7 @@ def _restore(record, folder):
     offset = bool(record.get("offset", False))
     with open(_backup_path(record, folder), encoding="utf-8") as reader:
         saved = json.load(reader)
-    ref_position = cmds.xform(ref, q=True, ws=True, t=True) if ref and offset else None
+    ref_position = _ref_position(ref) if ref and offset else None
     # Restore parents before children; do not change the hierarchy.
     targets = sorted(((cmds.ls(obj, l=True)[0], matrix) for obj, matrix in saved.items()),
                      key=lambda item: item[0].count("|"))
@@ -90,7 +106,7 @@ def Run(data, *args):
 def ExportPython(data, *args):
     path = _data_path(data)
     records = NLTA_General.readJsonFile(path) or []
-    helpers = (_objects, _backup_path, _backup, _restore, BuildBackupTransformAdvance)
+    helpers = (_objects, _backup_path, _ref_position, _backup, _restore, BuildBackupTransformAdvance)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in helpers)
     source = "\n".join("    " + line if line else "" for line in source.splitlines())
     script = (
@@ -129,11 +145,19 @@ def Save(data, *args):
 
 
 def _pick_ref(field, *args):
-    selected = cmds.ls(sl=True, l=True, o=True) or []
-    if len(selected) != 1 or cmds.nodeType(selected[0]) not in ("transform", "joint"):
-        cmds.warning("Select one transform or joint for Ref.")
+    selected = cmds.ls(sl=True, l=True) or []
+    if len(selected) != 1:
+        cmds.warning("Select one transform, joint or component (a component range is also supported) for Ref.")
         return
-    cmds.textField(field, e=True, text=selected[0])
+    ref = selected[0]
+    try:
+        position = _ref_position(ref)
+        if len(position) != 3:
+            raise ValueError("Expected a world position.")
+    except (RuntimeError, TypeError, ValueError, ZeroDivisionError):
+        cmds.warning("Ref must be a transform, joint or a supported point, edge or face.")
+        return
+    cmds.textField(field, e=True, text=ref)
 
 
 def Add(listUI, data, *args):
@@ -148,7 +172,8 @@ def Add(listUI, data, *args):
 
     line = cmds.rowColumnLayout(nc=3, cw=[(1, 65), (2, 272), (3, 32)], parent=item)
     cmds.text(label="Ref", parent=line)
-    row["ref"] = cmds.textField(text=data.get("ref", ""), parent=line)
+    row["ref"] = cmds.textField(text=data.get("ref", ""),
+                                ann="Transform, joint, vertex, edge, face, CV or other point component.", parent=line)
     cmds.button(label="->", c=partial(_pick_ref, row["ref"]), parent=line)
     options = cmds.rowColumnLayout(nc=2, cw=[(1, 120), (2, 240)], parent=item)
     row["offset"] = cmds.checkBox(label="Offset", v=bool(data.get("offset", False)),
