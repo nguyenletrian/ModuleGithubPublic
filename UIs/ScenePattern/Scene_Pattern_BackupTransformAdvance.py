@@ -10,7 +10,6 @@ import maya.cmds as cmds
 import NLTA_General, NLTA_UI
 
 ITEMS = {"items": {}, "order": []}
-SCENE_FOLDER = ""
 
 
 def DefaultSetting(path, *args):
@@ -88,24 +87,20 @@ def _restore(record, folder):
     return len(targets)
 
 
-def BuildBackupTransformAdvance(records, folder):
-    for record in records:
-        if not _objects(record):
-            continue
-        if record.get("operation", "export") == "import":
-            _restore(record, folder)
-        else:
-            _backup(record, folder)
+def BuildBackupTransformAdvance(records, folder, operation):
+    action = {"export": _backup, "import": _restore}[operation]
+    return sum(action(record, folder) for record in records if _objects(record))
 
 
 def Run(data, *args):
-    return BuildBackupTransformAdvance(NLTA_General.readJsonFile(_data_path(data)) or [],
-                                       data["sceneDataPath"])
+    # No implicit backup or restore from the Scene Pattern run shortcut.
+    cmds.warning("Transform Backup Advance: open the form and choose Export or Import.")
 
 
-def ExportPython(data, *args):
+def ExportPython(data, *args, operation="export"):
     path = _data_path(data)
-    records = NLTA_General.readJsonFile(path) or []
+    records = [{key: row[key] for key in ("objects", "ref", "offset") if key in row}
+               for row in NLTA_General.readJsonFile(path) or []]
     helpers = (_objects, _backup_path, _ref_position, _backup, _restore, BuildBackupTransformAdvance)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in helpers)
     source = "\n".join("    " + line if line else "" for line in source.splitlines())
@@ -113,14 +108,14 @@ def ExportPython(data, *args):
         "def main():\n"
         "    import os, json, hashlib\n"
         "    import maya.cmds as cmds\n\n"
-        "    # Saved backup and restore operations.\n"
+        "    # Apply the selected operation to all items.\n"
         "    BACKUP_DATA = " + repr(records) + "\n"
         "    BACKUP_FOLDER = " + repr(data["sceneDataPath"]) + "\n\n"
         + source + "\n\n"
-        + "    BuildBackupTransformAdvance(BACKUP_DATA, BACKUP_FOLDER)\n\n"
+        + "    BuildBackupTransformAdvance(BACKUP_DATA, BACKUP_FOLDER, " + repr(operation) + ")\n\n"
         + 'if __name__ == "__main__":\n    main()\n'
     )
-    filename = "Python_" + os.path.splitext(os.path.basename(__file__))[0] + ".py"
+    filename = "Python_" + os.path.splitext(os.path.basename(__file__))[0] + ("_Import.py" if operation == "import" else ".py")
     compile(script, filename, "exec")
     output = os.path.join(os.path.dirname(path), filename)
     with open(output, "w", encoding="utf-8") as writer:
@@ -135,13 +130,21 @@ def OpenExportFolder(data, *args):
 def _row_data(row):
     return {"objects": cmds.scrollField(row["objects"], q=True, text=True),
             "ref": cmds.textField(row["ref"], q=True, text=True).strip(),
-            "offset": cmds.checkBox(row["offset"], q=True, v=True),
-            "operation": cmds.optionMenu(row["operation"], q=True, v=True).lower()}
+            "offset": cmds.checkBox(row["offset"], q=True, v=True)}
+
+
+def _live_records():
+    return [_row_data(ITEMS["items"][ui]) for ui in ITEMS["order"]]
 
 
 def Save(data, *args):
-    records = [_row_data(ITEMS["items"][ui]) for ui in ITEMS["order"]]
-    NLTA_General.writeJsonFile(_data_path(data), records)
+    NLTA_General.writeJsonFile(_data_path(data), _live_records())
+
+
+def _apply_all(data, operation, *args):
+    count = BuildBackupTransformAdvance(_live_records(), data["sceneDataPath"], operation)
+    print("[Transform Backup Advance] {}: {} objects.".format(operation.title(), count))
+    return count
 
 
 def _pick_ref(field, *args):
@@ -165,44 +168,26 @@ def Add(listUI, data, *args):
     item = cmds.columnLayout(adj=True, parent=listUI, bgc=(0.15, 0.15, 0.15))
     line = cmds.rowColumnLayout(nc=3, cw=[(1, 65), (2, 272), (3, 32)], parent=item)
     cmds.text(label="Objects", parent=line)
-    row["objects"] = cmds.scrollField(wordWrap=True, h=110, text=data.get("objects", ""), parent=line)
+    row["objects"] = cmds.scrollField(wordWrap=True, h=52, text=data.get("objects", ""), parent=line)
     picks = cmds.columnLayout(adj=True, parent=line)
     cmds.button(label="->", c=partial(NLTA_UI.PickObject, row["objects"]), parent=picks)
     cmds.button(label="+", c=partial(NLTA_UI.PickObjectAdd, row["objects"]), parent=picks)
 
-    line = cmds.rowColumnLayout(nc=3, cw=[(1, 65), (2, 272), (3, 32)], parent=item)
+    line = cmds.rowColumnLayout(nc=5, cw=[(1, 40), (2, 202), (3, 28), (4, 70), (5, 29)], parent=item)
     cmds.text(label="Ref", parent=line)
     row["ref"] = cmds.textField(text=data.get("ref", ""),
                                 ann="Transform, joint, vertex, edge, face, CV or other point component.", parent=line)
     cmds.button(label="->", c=partial(_pick_ref, row["ref"]), parent=line)
-    options = cmds.rowColumnLayout(nc=2, cw=[(1, 120), (2, 240)], parent=item)
     row["offset"] = cmds.checkBox(label="Offset", v=bool(data.get("offset", False)),
-                                  ann="Keep the world position difference from Ref.", parent=options)
-    row["operation"] = cmds.optionMenu(label="Run", parent=options)
-    cmds.menuItem(label="Export", parent=row["operation"])
-    cmds.menuItem(label="Import", parent=row["operation"])
-    cmds.optionMenu(row["operation"], e=True, v="Import" if data.get("operation") == "import" else "Export")
+                                  ann="Keep the world position difference from Ref.", parent=line)
 
     def remove(*unused):
         ITEMS["order"].remove(item)
         del ITEMS["items"][item]
         cmds.deleteUI(item)
 
-    def export(*unused):
-        record = _row_data(row)
-        count = _backup(record, SCENE_FOLDER)
-        print("[Transform Backup Advance] Exported {} objects.".format(count))
-
-    def restore(*unused):
-        record = _row_data(row)
-        count = _restore(record, SCENE_FOLDER)
-        print("[Transform Backup Advance] Restored {} objects.".format(count))
-
-    buttons = cmds.rowColumnLayout(nc=3, cw=[(1, 40), (2, 165), (3, 165)], parent=item)
-    cmds.button(label="X", bgc=(0.5, 0.2, 0.2), c=remove, parent=buttons)
-    cmds.button(label="Export", c=export, parent=buttons)
-    cmds.button(label="Import", c=restore, parent=buttons)
-    cmds.separator(h=8, style="none", parent=item)
+    cmds.button(label="X", bgc=(0.5, 0.2, 0.2), c=remove, parent=line)
+    cmds.separator(h=4, style="none", parent=item)
     ITEMS["items"][item] = row
     ITEMS["order"].append(item)
 
@@ -217,20 +202,21 @@ def Load(data, listUI, *args):
 
 
 def Form(data, *args):
-    global SCENE_FOLDER
-    SCENE_FOLDER = data["sceneDataPath"]
     form = NLTA_General.LoadModule("Scene_Form").Create(data)
     listUI = form["listUI"]
     buttons = cmds.rowColumnLayout(nc=4, parent=form["buttonUI"])
     cmds.button(label="Add", w=100, c=partial(Add, listUI, {}), parent=buttons)
     cmds.button(label="Save", w=100, c=partial(Save, data), parent=buttons)
-    cmds.button(label="Run", w=100, c=partial(Run, data), parent=buttons)
 
-    def save_export(*unused):
+    def save_export_python(operation, *unused):
         Save(data)
-        ExportPython(data)
+        ExportPython(data, operation=operation)
 
-    export = cmds.button(label="Export Py", w=105, c=save_export, parent=buttons)
-    menu = cmds.popupMenu(parent=export, button=3)
-    cmds.menuItem(label="Open Folder", c=partial(OpenExportFolder, data), parent=menu)
+    for operation in ("export", "import"):
+        button = cmds.button(label=operation.title(), w=100,
+                             c=partial(_apply_all, data, operation), parent=buttons)
+        menu = cmds.popupMenu(parent=button, button=3)
+        cmds.menuItem(label="Export Py (" + operation.title() + ")",
+                      c=partial(save_export_python, operation), parent=menu)
+        cmds.menuItem(label="Open Folder", c=partial(OpenExportFolder, data), parent=menu)
     Load(data, listUI)
