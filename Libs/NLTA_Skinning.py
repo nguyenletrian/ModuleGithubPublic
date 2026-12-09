@@ -1229,6 +1229,67 @@ def _MirrorInfluenceIndices(skinFn):
     return influences, mapping
 
 
+def _MirrorInfluenceSides(skinFn, skin, influenceMap, axisIndex, direction):
+    """Orient influence pairs in the geometry's bind space."""
+    geometryMatrix = om.MMatrix(cmds.getAttr(skin + ".geomMatrix"))
+    inverse = geometryMatrix.inverse()
+    positions = []
+    for dag in skinFn.influenceObjects():
+        index = skinFn.indexOfInfluenceObject(dag)
+        bind = om.MMatrix(cmds.getAttr("{}.bindPreMatrix[{}]".format(skin, index))).inverse()
+        point = om.MPoint(bind[12], bind[13], bind[14]) * inverse
+        positions.append(point[axisIndex])
+    pairs = []
+    for i, j in enumerate(influenceMap):
+        if j is None or j <= i:
+            continue
+        delta = positions[i] - positions[j]
+        if abs(delta) <= 1e-8:
+            continue
+        positive, negative = (i, j) if delta > 0 else (j, i)
+        pairs.append((positive, negative) if direction == "+" else (negative, positive))
+    return pairs
+
+
+def _MirrorInfluenceRow(original, reflected, pairs, neutral, maxInfluences=0):
+    """Keep source influences fixed and replace only their mirrored partners."""
+    tolerance = 1e-8
+    if abs(sum(original) - 1.0) > tolerance or abs(sum(reflected) - 1.0) > tolerance:
+        return None
+    values = list(original)
+    for src, dst in pairs:
+        values[dst] = reflected[src]
+
+    # Only center/neutral influences can absorb the remaining budget.
+    # Never normalize a protected source influence down.
+    fixed = sum(value for i, value in enumerate(values) if i not in neutral)
+    remaining = 1.0 - fixed
+    if remaining < -tolerance:
+        return None
+    remaining = max(0.0, remaining)
+    if neutral:
+        total = sum(original[i] for i in neutral)
+        if total > tolerance:
+            for i in neutral:
+                values[i] = remaining * original[i] / total
+        elif remaining > tolerance:
+            total = sum(reflected[i] for i in neutral)
+            if total <= tolerance:
+                return None
+            for i in neutral:
+                values[i] = remaining * reflected[i] / total
+        else:
+            for i in neutral:
+                values[i] = 0.0
+    elif remaining > tolerance:
+        return None
+    if maxInfluences and sum(v > tolerance for v in values) > maxInfluences:
+        return None
+    if abs(sum(values) - 1.0) > tolerance:
+        return None
+    return values
+
+
 def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
     dag = NLTA_OpenMaya.GetDagPath(_SkinGeometryShape(mesh))
     skinFn = getSkinClusterFn(skin)
@@ -1251,60 +1312,65 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
         faces.append(list(ids[cursor:cursor + count]))
         cursor += count
 
-    pairs, mapping = _MirrorTopologyPairs(points, faces, {"x": 0, "y": 1, "z": 2}[axis])
+    _, mapping = _MirrorTopologyPairs(points, faces, {"x": 0, "y": 1, "z": 2}[axis])
     selected = {int(item.rsplit("[", 1)[1][:-1]) for item in components}
-    if selected:
-        pairs = [(a, b) for a, b in pairs if a in selected or b in selected]
-    if direction == "-":
-        pairs = [(b, a) for a, b in pairs]
-    if not pairs:
+    wanted = selected | {mapping[i] for i in selected if i in mapping} if selected else set(range(len(points)))
+    vertices = sorted(i for i in wanted if i in mapping and mapping.get(mapping[i]) == i)
+    if not vertices:
         cmds.warning("Mirror Skin: no reliable topology pairs. No weights changed.")
         return False
-    covered = {i for pair in pairs for i in pair}
-    wanted = selected or set(range(len(points)))
-    skipped = wanted - covered - {i for i, j in mapping.items() if i == j}
+    skipped = wanted - set(vertices)
     if skipped:
-        cmds.warning("Mirror Skin: {} vertices without reliable pairs were left unchanged.".format(len(skipped)))
+        cmds.warning("Mirror Skin: {} vertices without reliable pairs left unchanged.".format(len(skipped)))
 
     influences, influenceMap = _MirrorInfluenceIndices(skinFn)
-    sourceIds = sorted({a for a, _ in pairs})
-    sourceComp = CreateVertexComponent(sourceIds)
-    weights, influenceCount = skinFn.getWeights(dag, sourceComp)
-    blend = skinFn.getBlendWeights(dag, sourceComp)
-    rows = {i: row for row, i in enumerate(sourceIds)}
-    changes = []
-    for a, b in pairs:
-        row = rows[a]
-        values = [0.0] * influenceCount
-        for i in range(influenceCount):
-            weight = weights[row * influenceCount + i]
-            j = influenceMap[i]
-            if j is None:
-                if abs(weight) > 1e-8:
-                    cmds.warning("Mirror Skin: missing mirrored influence {}. No weights changed.".format(influences[i]))
-                    return False
-            else:
-                values[j] += weight
-        changes.append((b, values, blend[row]))
+    influencePairs = _MirrorInfluenceSides(skinFn, skin, influenceMap, {"x": 0, "y": 1, "z": 2}[axis], direction)
+    if not influencePairs:
+        cmds.warning("Mirror Skin: no reliable directional influence pairs. No weights changed.")
+        return False
+    # Self-mapped influences are eligible for normalization only if they are
+    # not sided or unpaired. Unresolved influences remain protected.
+    neutral = {i for i, j in enumerate(influenceMap) if i == j}
+    readIds = sorted(set(vertices) | {mapping[i] for i in vertices})
+    comp = CreateVertexComponent(readIds)
+    weights, influenceCount = skinFn.getWeights(dag, comp)
+    rows = {i: list(weights[row * influenceCount:(row + 1) * influenceCount])
+            for row, i in enumerate(readIds)}
+    maintain = cmds.getAttr(skin + ".maintainMaxInfluences")
+    maximum = cmds.getAttr(skin + ".maxInfluences") if maintain else 0
+    changes, conflicts = [], []
+    for vertex in vertices:
+        original = rows[vertex]
+        reflected = rows[mapping[vertex]]
+        values = _MirrorInfluenceRow(original, reflected, influencePairs, neutral, maximum)
+        if values is None:
+            conflicts.append(vertex)
+            continue
+        if any(abs(a - b) > 1e-10 for a, b in zip(original, values)):
+            changes.append((vertex, values))
 
-    # Native commands keep Undo working. Snapshot all source rows before writes.
+    if conflicts:
+        cmds.warning("Mirror Skin: {} vertices have insufficient weight budget, unnormalized weights "
+                     "or exceed Max Influences. Left unchanged.".format(len(conflicts)))
+    if not changes:
+        print("[Mirror Skin Influence] No weights changed.")
+        return not conflicts
+
+    # Native commands keep Undo working. Read all source weights before writes.
     locks = {name: cmds.getAttr(name + ".liw") for name in influences
              if cmds.objExists(name + ".liw") and cmds.getAttr(name + ".liw")}
     normalize = cmds.getAttr(skin + ".normalizeWeights")
-    maintain = cmds.getAttr(skin + ".maintainMaxInfluences")
-    cmds.undoInfo(openChunk=True, chunkName="NLTA Mirror Skin Topology")
+    cmds.undoInfo(openChunk=True, chunkName="NLTA Mirror Skin Influence")
     try:
         for name in locks:
             cmds.setAttr(name + ".liw", 0)
         cmds.setAttr(skin + ".normalizeWeights", 0)
         cmds.setAttr(skin + ".maintainMaxInfluences", 0)
         groups = {}
-        for vertex, values, blendWeight in changes:
+        for vertex, values in changes:
             groups.setdefault(tuple(values), []).append("{}.vtx[{}]".format(mesh, vertex))
-        for values, vertices in groups.items():
-            cmds.skinPercent(skin, vertices, tv=list(zip(influences, values)), normalize=False)
-        for vertex, _, blendWeight in changes:
-            cmds.setAttr("{}.blendWeights[{}]".format(skin, vertex), blendWeight)
+        for values, targets in groups.items():
+            cmds.skinPercent(skin, targets, tv=list(zip(influences, values)), normalize=False)
     finally:
         try:
             cmds.setAttr(skin + ".normalizeWeights", normalize)
@@ -1313,12 +1379,11 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
                 cmds.setAttr(name + ".liw", value)
         finally:
             cmds.undoInfo(closeChunk=True)
+    # Blend weights are per-vertex, not directional influence weights.
     if not paintSkin and selected:
-        cmds.select(["{}.vtx[{}]".format(mesh, i) for i in sorted(covered | selected)], r=True)
-    print("[Mirror Skin Topology] {} -> {} | {} vertices | {} unmatched".format(
-        "+" + axis.upper() if direction == "+" else "-" + axis.upper(),
-        "-" + axis.upper() if direction == "+" else "+" + axis.upper(),
-        len(changes), len(skipped)))
+        cmds.select(["{}.vtx[{}]".format(mesh, i) for i in sorted(wanted)], r=True)
+    print("[Mirror Skin Influence] {} | {} influence pairs | {} changed | {} conflicts | {} unmatched".format(
+        direction + axis.upper(), len(influencePairs), len(changes), len(conflicts), len(skipped)))
     return True
 
 
