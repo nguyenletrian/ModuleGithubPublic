@@ -1235,7 +1235,7 @@ def _MirrorInfluenceSides(skinFn, skin, influenceMap, axisIndex, direction):
     inverse = geometryMatrix.inverse()
     positions = []
     for dag in skinFn.influenceObjects():
-        index = skinFn.indexOfInfluenceObject(dag)
+        index = skinFn.indexForInfluenceObject(dag)
         bind = om.MMatrix(cmds.getAttr("{}.bindPreMatrix[{}]".format(skin, index))).inverse()
         point = om.MPoint(bind[12], bind[13], bind[14]) * inverse
         positions.append(point[axisIndex])
@@ -1387,7 +1387,18 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
     return True
 
 
-def mirrorSkin(axis, neg_pos, *arr):
+def smartMirrorSkin(*arr):
+    direction = cmds.confirmDialog(
+        title="Smart Mirror",
+        message="Choose source direction",
+        button=["+X", "-X", "Cancel"],
+        defaultButton="+X", cancelButton="Cancel", dismissString="Cancel")
+    if direction in ("+X", "-X"):
+        return mirrorSkin("x", direction[0], smart=True)
+    return False
+
+
+def mirrorSkin(axis, neg_pos, *arr, smart=False):
     """Mirror selected vertices, or the whole skinned mesh when none are selected.
 
     Resolve Paint Skin components even when Maya includes their mesh or
@@ -1458,7 +1469,7 @@ def mirrorSkin(axis, neg_pos, *arr):
         cmds.warning("No skinCluster found on {}.".format(mesh))
         return False
 
-    if axis == "x":
+    if smart:
         return _MirrorSkinTopology(mesh, skin, axis, neg_pos, components, paint_skin)
 
     options = dict(sourceSkin=skin, destinationSkin=skin,
