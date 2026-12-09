@@ -1290,7 +1290,54 @@ def _MirrorInfluenceRow(original, reflected, pairs, neutral, maxInfluences=0):
     return values
 
 
+def _SmartMirrorPlan(points, mapping, selected, rows, influenceMap, influencePairs,
+                     axisIndex, direction, maxInfluences=0):
+    """Mirror a selected source region, including its cross-plane overlap."""
+    tolerance = 1e-8
+    side = 1 if direction == "+" else -1
+    neutral = {i for i, j in enumerate(influenceMap) if i == j}
+    changes, conflicts, skipped = {}, set(), set()
+    for vertex in sorted(selected):
+        partner = mapping.get(vertex)
+        if partner is None or mapping.get(partner) != vertex:
+            skipped.add(vertex)
+            continue
+        if partner in selected:
+            # Both vertices are in the source region: preserve source columns.
+            values = _MirrorInfluenceRow(rows[vertex], rows[partner], influencePairs,
+                                         neutral, maxInfluences)
+            if values is None:
+                conflicts.add(vertex)
+            else:
+                changes[vertex] = (values, None)
+        elif side * points[vertex][axisIndex] >= -tolerance:
+            # A normal-side selected vertex may write to its unselected partner.
+            original = rows[vertex]
+            values = [0.0] * len(original)
+            valid = abs(sum(original) - 1.0) <= tolerance
+            for i, weight in enumerate(original):
+                j = influenceMap[i]
+                if j is None:
+                    if abs(weight) > tolerance:
+                        valid = False
+                else:
+                    values[j] += weight
+            if maxInfluences and sum(v > tolerance for v in values) > maxInfluences:
+                valid = False
+            if not valid or abs(sum(values) - 1.0) > tolerance:
+                conflicts.add(partner)
+            else:
+                changes[partner] = (values, vertex)
+        else:
+            # Cross-plane source vertices must have a partner in the selection.
+            skipped.add(vertex)
+    return changes, conflicts, skipped
+
+
 def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
+    if not components:
+        cmds.warning("Smart Mirror: select source vertices first.")
+        return False
     dag = NLTA_OpenMaya.GetDagPath(_SkinGeometryShape(mesh))
     skinFn = getSkinClusterFn(skin)
     meshFn = om.MFnMesh(dag)
@@ -1312,49 +1359,78 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
         faces.append(list(ids[cursor:cursor + count]))
         cursor += count
 
-    _, mapping = _MirrorTopologyPairs(points, faces, {"x": 0, "y": 1, "z": 2}[axis])
+    axisIndex = {"x": 0, "y": 1, "z": 2}[axis]
+    _, mapping = _MirrorTopologyPairs(points, faces, axisIndex)
     selected = {int(item.rsplit("[", 1)[1][:-1]) for item in components}
-    wanted = selected | {mapping[i] for i in selected if i in mapping} if selected else set(range(len(points)))
-    vertices = sorted(i for i in wanted if i in mapping and mapping.get(mapping[i]) == i)
-    if not vertices:
-        cmds.warning("Mirror Skin: no reliable topology pairs. No weights changed.")
+    if any(i < 0 or i >= len(points) for i in selected):
+        cmds.warning("Smart Mirror: invalid vertex selection.")
         return False
-    skipped = wanted - set(vertices)
-    if skipped:
-        cmds.warning("Mirror Skin: {} vertices without reliable pairs left unchanged.".format(len(skipped)))
+    # Exact reciprocal position matches supplement topology for partial shells.
+    from collections import defaultdict
+    spans = [max(p[k] for p in points) - min(p[k] for p in points) for k in range(3)]
+    tolerance = max(max(spans) * 0.0001, 1e-7)
+    grid = defaultdict(list)
+
+    def cell(p):
+        return tuple(int(round(p[k] / tolerance)) for k in range(3))
+
+    for i, point in enumerate(points):
+        grid[cell(point)].append(i)
+
+    def nearest(i):
+        p = list(points[i])
+        p[axisIndex] *= -1.0
+        x, y, z = cell(p)
+        hits = []
+        limit = tolerance * tolerance
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for j in grid.get((x + dx, y + dy, z + dz), ()):
+                        d = sum((p[k] - points[j][k]) ** 2 for k in range(3))
+                        if d <= limit:
+                            hits.append((d, j))
+        hits.sort()
+        if hits and (len(hits) == 1 or hits[1][0] - hits[0][0] > limit * 0.01):
+            return hits[0][1]
+        return None
+
+    for i in sorted(selected):
+        if i in mapping:
+            continue
+        j = nearest(i)
+        if j is not None and j not in mapping and nearest(j) == i:
+            mapping[i], mapping[j] = j, i
 
     influences, influenceMap = _MirrorInfluenceIndices(skinFn)
-    influencePairs = _MirrorInfluenceSides(skinFn, skin, influenceMap, {"x": 0, "y": 1, "z": 2}[axis], direction)
+    influencePairs = _MirrorInfluenceSides(skinFn, skin, influenceMap, axisIndex, direction)
     if not influencePairs:
-        cmds.warning("Mirror Skin: no reliable directional influence pairs. No weights changed.")
+        cmds.warning("Smart Mirror: no reliable directional influence pairs. No weights changed.")
         return False
-    # Self-mapped influences are eligible for normalization only if they are
-    # not sided or unpaired. Unresolved influences remain protected.
-    neutral = {i for i, j in enumerate(influenceMap) if i == j}
-    readIds = sorted(set(vertices) | {mapping[i] for i in vertices})
+    readIds = sorted(selected | {mapping[i] for i in selected if i in mapping})
     comp = CreateVertexComponent(readIds)
     weights, influenceCount = skinFn.getWeights(dag, comp)
+    blend = skinFn.getBlendWeights(dag, comp)
     rows = {i: list(weights[row * influenceCount:(row + 1) * influenceCount])
             for row, i in enumerate(readIds)}
+    blendRows = dict(zip(readIds, blend))
     maintain = cmds.getAttr(skin + ".maintainMaxInfluences")
     maximum = cmds.getAttr(skin + ".maxInfluences") if maintain else 0
-    changes, conflicts = [], []
-    for vertex in vertices:
-        original = rows[vertex]
-        reflected = rows[mapping[vertex]]
-        values = _MirrorInfluenceRow(original, reflected, influencePairs, neutral, maximum)
-        if values is None:
-            conflicts.append(vertex)
-            continue
-        if any(abs(a - b) > 1e-10 for a, b in zip(original, values)):
-            changes.append((vertex, values))
-
+    plan, conflicts, skipped = _SmartMirrorPlan(points, mapping, selected, rows,
+                                                influenceMap, influencePairs, axisIndex,
+                                                direction, maximum)
+    changes = [(vertex, values, source) for vertex, (values, source) in sorted(plan.items())
+               if any(abs(a - b) > 1e-10 for a, b in zip(rows[vertex], values))
+               or (source is not None and abs(blendRows[vertex] - blendRows[source]) > 1e-10)]
+    if skipped:
+        cmds.warning("Smart Mirror: {} selected vertices have no reliable partner or cross-plane partner "
+                     "outside selection. Left unchanged.".format(len(skipped)))
     if conflicts:
-        cmds.warning("Mirror Skin: {} vertices have insufficient weight budget, unnormalized weights "
-                     "or exceed Max Influences. Left unchanged.".format(len(conflicts)))
+        cmds.warning("Smart Mirror: {} vertices have insufficient weight budget, missing influences, "
+                     "unnormalized weights or exceed Max Influences. Left unchanged.".format(len(conflicts)))
     if not changes:
-        print("[Mirror Skin Influence] No weights changed.")
-        return not conflicts
+        print("[Smart Mirror] No weights changed.")
+        return not (conflicts or skipped)
 
     # Native commands keep Undo working. Read all source weights before writes.
     locks = {name: cmds.getAttr(name + ".liw") for name in influences
@@ -1367,10 +1443,13 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
         cmds.setAttr(skin + ".normalizeWeights", 0)
         cmds.setAttr(skin + ".maintainMaxInfluences", 0)
         groups = {}
-        for vertex, values in changes:
+        for vertex, values, source in changes:
             groups.setdefault(tuple(values), []).append("{}.vtx[{}]".format(mesh, vertex))
         for values, targets in groups.items():
             cmds.skinPercent(skin, targets, tv=list(zip(influences, values)), normalize=False)
+        for vertex, _, source in changes:
+            if source is not None:
+                cmds.setAttr("{}.blendWeights[{}]".format(skin, vertex), blendRows[source])
     finally:
         try:
             cmds.setAttr(skin + ".normalizeWeights", normalize)
@@ -1379,11 +1458,9 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
                 cmds.setAttr(name + ".liw", value)
         finally:
             cmds.undoInfo(closeChunk=True)
-    # Blend weights are per-vertex, not directional influence weights.
-    if not paintSkin and selected:
-        cmds.select(["{}.vtx[{}]".format(mesh, i) for i in sorted(wanted)], r=True)
-    print("[Mirror Skin Influence] {} | {} influence pairs | {} changed | {} conflicts | {} unmatched".format(
-        direction + axis.upper(), len(influencePairs), len(changes), len(conflicts), len(skipped)))
+    # Keep the original selection for repeatable Smart Mirror operations.
+    print("[Smart Mirror] {} | {} selected | {} changed | {} conflicts | {} skipped".format(
+        direction + axis.upper(), len(selected), len(changes), len(conflicts), len(skipped)))
     return True
 
 
@@ -1470,6 +1547,9 @@ def mirrorSkin(axis, neg_pos, *arr, smart=False):
         return False
 
     if smart:
+        if not components:
+            cmds.warning("Smart Mirror: select source vertices first.")
+            return False
         return _MirrorSkinTopology(mesh, skin, axis, neg_pos, components, paint_skin)
 
     options = dict(sourceSkin=skin, destinationSkin=skin,
