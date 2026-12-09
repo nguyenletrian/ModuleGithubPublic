@@ -952,13 +952,7 @@ def ClearWeight(JointActive=None):
         changed = True
 
     if changed:
-        skinFn.setWeights(
-            dagPath,
-            component,
-            om.MIntArray(range(influenceCount)),
-            newWeights,
-            False
-        )
+        NLTA_OpenMaya.SetSkinWeightsUndoable(dagPath, skinFn, component, newWeights)
         cmds.skinCluster(skin, e=True, forceNormalizeWeights=True)
 
     return changed
@@ -1746,10 +1740,8 @@ def mirrorSkin(axis, neg_pos, *arr, smart=False):
             cmds.copySkinWeights(**options)
         finally:
             if untouchedComp is not None:
-                skinFn.setWeights(dagPath, untouchedComp,
-                                  om.MIntArray(range(influenceCount)),
-                                  originalWeights, False)
-                skinFn.setBlendWeights(dagPath, untouchedComp, originalBlendWeights)
+                NLTA_OpenMaya.SetSkinWeightsUndoable(dagPath, skinFn, untouchedComp, originalWeights)
+                NLTA_OpenMaya.SetBlendWeightsUndoable(dagPath, skinFn, untouchedComp, originalBlendWeights)
         # Keep the Paint Skin tool and its current vertex selection untouched.
         if not paint_skin:
             cmds.select(["{}.vtx[{}]".format(mesh, i) for i in sorted(expanded)], r=True)
@@ -2252,13 +2244,7 @@ def fixMaxInfluence(*arr, maxInfluence=None):
             changed = True
 
         if changed:
-            skinFn.setWeights(
-                dagPath,
-                component,
-                om.MIntArray(range(influenceCount)),
-                newWeights,
-                False
-            )
+            NLTA_OpenMaya.SetSkinWeightsUndoable(dagPath, skinFn, component, newWeights)
 
     cmds.warning("Done (OpenMaya)!!!")
 
@@ -2598,13 +2584,7 @@ def RemoveJoint(*args):
                     newWeights[offset + parentIndex] += sourceWeight
                     newWeights[offset + sourceIndex] = 0.0
 
-            skinFn.setWeights(
-                dagPath,
-                component,
-                om.MIntArray(range(influenceCount)),
-                newWeights,
-                False
-            )
+            NLTA_OpenMaya.SetSkinWeightsUndoable(dagPath, skinFn, component, newWeights)
             cmds.skinCluster(skin, e=True, removeInfluence=sourceName)
 
     cmds.select(clear=True)
