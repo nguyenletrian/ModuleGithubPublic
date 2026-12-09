@@ -1290,6 +1290,102 @@ def _MirrorInfluenceRow(original, reflected, pairs, neutral, maxInfluences=0):
     return values
 
 
+def _SmartClosestTriangle(point, a, b, c):
+    """Closest point on a triangle, including degenerate triangles."""
+    def dot(u, v):
+        return sum(x * y for x, y in zip(u, v))
+
+    def sub(u, v):
+        return tuple(x - y for x, y in zip(u, v))
+
+    ab, ac, ap = sub(b, a), sub(c, a), sub(point, a)
+    aa, bb, cc = dot(ab, ab), dot(ab, ac), dot(ac, ac)
+    denominator = aa * cc - bb * bb
+    candidates = []
+    if denominator > max(aa * cc * 1e-14, 0.0):
+        d, e = dot(ap, ab), dot(ap, ac)
+        u = (cc * d - bb * e) / denominator
+        v = (aa * e - bb * d) / denominator
+        if u >= 0.0 and v >= 0.0 and u + v <= 1.0:
+            candidates.append((1.0 - u - v, u, v))
+    corners = (a, b, c)
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        edge = sub(corners[j], corners[i])
+        length = dot(edge, edge)
+        t = max(0.0, min(1.0, dot(sub(point, corners[i]), edge) / length)) if length else 0.0
+        weights = [0.0, 0.0, 0.0]
+        weights[i], weights[j] = 1.0 - t, t
+        candidates.append(tuple(weights))
+
+    def distance(weights):
+        return sum((sum(weights[i] * corners[i][k] for i in range(3)) - point[k]) ** 2
+                   for k in range(3))
+
+    weights = min(candidates, key=distance)
+    return distance(weights), weights
+
+
+def _SmartTriangleTree(points, triangles):
+    """AABB hierarchy over the original triangles, no scene nodes needed."""
+    bounds = []
+    for triangle in triangles:
+        corners = [points[i] for i in triangle]
+        low = tuple(min(p[k] for p in corners) for k in range(3))
+        high = tuple(max(p[k] for p in corners) for k in range(3))
+        bounds.append((low, high))
+
+    def build(indices):
+        low = tuple(min(bounds[i][0][k] for i in indices) for k in range(3))
+        high = tuple(max(bounds[i][1][k] for i in indices) for k in range(3))
+        if len(indices) <= 8:
+            return low, high, indices, None
+        axis = max(range(3), key=lambda k: high[k] - low[k])
+        indices.sort(key=lambda i: bounds[i][0][axis] + bounds[i][1][axis])
+        mid = len(indices) // 2
+        return low, high, build(indices[:mid]), build(indices[mid:])
+
+    return build(list(range(len(triangles)))) if triangles else None
+
+
+def _SmartClosestSurface(point, points, triangles, tree, limit):
+    """Return the closest triangle vertex IDs and interpolation coefficients."""
+    if tree is None:
+        return None
+    bestDistance = limit * limit
+    best = None
+    ambiguous = False
+    epsilon = max(bestDistance * 1e-10, 1e-20)
+
+    def boxDistance(node):
+        low, high = node[:2]
+        return sum(max(low[k] - point[k], point[k] - high[k], 0.0) ** 2
+                   for k in range(3))
+
+    def visit(node):
+        nonlocal bestDistance, best, ambiguous
+        if boxDistance(node) > bestDistance + epsilon:
+            return
+        low, high, left, right = node
+        if right is not None:
+            for child in sorted((left, right), key=boxDistance):
+                visit(child)
+            return
+        for index in left:
+            ids = triangles[index]
+            distance, weights = _SmartClosestTriangle(point, *(points[i] for i in ids))
+            if distance > bestDistance + epsilon or distance > limit * limit:
+                continue
+            candidate = {i: w for i, w in zip(ids, weights) if w > 1e-7}
+            if best is None or distance < bestDistance - epsilon:
+                bestDistance, best, ambiguous = distance, candidate, False
+            elif any(abs(candidate.get(i, 0.0) - best.get(i, 0.0)) > 1e-6
+                     for i in set(candidate) | set(best)):
+                ambiguous = True
+
+    visit(tree)
+    return list(best.items()) if best and not ambiguous else None
+
+
 def _SmartMirrorSamples(inputMesh, points, faces, selected, axisIndex):
     """Sample the reflected selection on the original mesh surface."""
     from collections import defaultdict
@@ -1313,8 +1409,9 @@ def _SmartMirrorSamples(inputMesh, points, faces, selected, axisIndex):
 
     low = [min(points[i][k] for i in selected) for k in range(3)]
     high = [max(points[i][k] for i in selected) for k in range(3)]
-    intersector = om.MMeshIntersector()
-    intersector.create(inputMesh.object(), om.MMatrix())
+    _, triangleIds = inputMesh.getTriangles()
+    triangles = [tuple(triangleIds[i:i + 3]) for i in range(0, len(triangleIds), 3)]
+    tree = _SmartTriangleTree(points, triangles)
     samples = {}
     for vertex, point in enumerate(points):
         reflected = list(point)
@@ -1343,13 +1440,7 @@ def _SmartMirrorSamples(inputMesh, points, faces, selected, axisIndex):
             if source in selected:
                 samples[vertex] = [(source, 1.0)]
             continue
-        hit = intersector.getClosestPoint(om.MPoint(*reflected), limit)
-        if hit is None:
-            continue
-        triangle = inputMesh.getPolygonTriangleVertices(hit.face, hit.triangle)
-        u, v = hit.barycentricCoords
-        coefficients = [max(0.0, u), max(0.0, v), max(0.0, 1.0 - u - v)]
-        contributors = [(i, value) for i, value in zip(triangle, coefficients) if value > 1e-7]
+        contributors = _SmartClosestSurface(reflected, points, triangles, tree, limit)
         if not contributors or any(i not in selected for i, _ in contributors):
             continue
         total = sum(value for _, value in contributors)
