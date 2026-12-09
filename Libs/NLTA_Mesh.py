@@ -1303,13 +1303,7 @@ def CopySkinByVertexPairs(meshA, meshB, pairs):
             if weight:
                 targetWeights[targetOffset + influenceMap[sourceInfluenceIndex]] = weight
 
-    skinB.setWeights(
-        dagB,
-        targetComponent,
-        om.MIntArray(range(influenceCountB)),
-        om.MDoubleArray(targetWeights),
-        False
-    )
+    NLTA_OpenMaya.SetSkinWeightsUndoable(dagB, skinB, targetComponent, om.MDoubleArray(targetWeights))
     print("Copied skin weights: {} vertices".format(len(pairs)))
 
 
@@ -1397,13 +1391,7 @@ def MirrorSkinByPairs(mesh, vertexPairs, jointPairs):
             if influenceB is not None:
                 targetWeights[offset + influenceB] = weight
 
-    skinFn.setWeights(
-        dagPath,
-        targetComponent,
-        om.MIntArray(range(influenceCount)),
-        targetWeights,
-        False
-    )
+    NLTA_OpenMaya.SetSkinWeightsUndoable(dagPath, skinFn, targetComponent, targetWeights)
     print("Mirrored skin: {} vertices".format(len(vertexPairs)))
 
 
@@ -1450,7 +1438,7 @@ def MirrorVertexPositionsByPairs(mesh, pairs):
     for vertexA, vertexB in pairs:
         points[vertexB] = MirrorPointByPlane(points[vertexA], planePoint, planeNormal)
 
-    meshFn.setPoints(points, om.MSpace.kWorld)
+    NLTA_OpenMaya.SetMeshPointsUndoable(meshFn, points, om.MSpace.kWorld)
     meshFn.updateSurface()
 
 
