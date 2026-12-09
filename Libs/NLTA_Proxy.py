@@ -395,41 +395,46 @@ def pastProxy(*arr):
 
 
 def SelectClosetFaces(*arr):
-    def get_mesh_fn(mesh):
-        sel = om.MSelectionList()
-        sel.add(mesh)
-        dag = sel.getDagPath(0)
-        return om.MFnMesh(dag)
+    def get_mesh_shape(obj):
+        if cmds.nodeType(obj) == "mesh":
+            return obj if not cmds.getAttr(obj + ".intermediateObject") else None
+        shapes = cmds.listRelatives(obj, s=True, ni=True, f=True, type="mesh") or []
+        return shapes[0] if len(shapes) == 1 else None
 
     def get_face_centroids(mesh):
-        fn = get_mesh_fn(mesh)
+        sel = om.MSelectionList()
+        sel.add(mesh)
+        fn = om.MFnMesh(sel.getDagPath(0))
+        points = fn.getPoints(om.MSpace.kWorld)
         centroids = {}
         for i in range(fn.numPolygons):
-            points = fn.getPolygonVertices(i)
-            verts = [om.MVector(fn.getPoint(v, om.MSpace.kWorld)) for v in points]
-            c = sum(verts, om.MVector()) / len(verts)
-            centroids[i] = c
+            ids = fn.getPolygonVertices(i)
+            centroids[i] = sum((om.MVector(points[v]) for v in ids), om.MVector()) / len(ids)
         return centroids
 
-    def FindMatchingFaces(source,target, tolerance=0.001):
-        centA = get_face_centroids(source)
-        centB = get_face_centroids(target)
-        matches = []
-        for fA, cA in centA.items():
-            for fB, cB in centB.items():
-                if (cA - cB).length() < tolerance:
-                    matches.append(fB)
-        return matches
-    objs = cmds.ls(selection=True)
-    source = objs[0]
-    targets = objs[1:]
-    faces = []
-    for target in targets:
-        facesID = FindMatchingFaces(source,target)
-        for faceID in facesID:
-            faces.append("%s.f[%s]" % (target, faceID))
-    cmds.select(faces)
+    objs = cmds.ls(sl=True, l=True, o=True) or []
+    if len(objs) < 2:
+        cmds.warning("Select source mesh first, then target mesh(es).")
+        return
+    shapes = [get_mesh_shape(obj) for obj in objs]
+    if any(shape is None for shape in shapes):
+        cmds.warning("Closest Faces: select mesh shapes or transforms with one visible mesh: " +
+                     ", ".join(obj for obj, shape in zip(objs, shapes) if shape is None))
+        return
 
+    centA = get_face_centroids(shapes[0])
+    tolerance = 0.001
+    faces = []
+    for target, shape in zip(objs[1:], shapes[1:]):
+        if shape == shapes[0]:
+            continue
+        centB = get_face_centroids(shape)
+        for fB, cB in centB.items():
+            if any((cA - cB).length() < tolerance for cA in centA.values()):
+                faces.append("%s.f[%s]" % (target, fB))
+    cmds.select(faces, r=True)
+    if not faces:
+        cmds.warning("Closest Faces: no matching face centers.")
 
 
 #### RETOPOLOGY
