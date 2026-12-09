@@ -151,6 +151,7 @@ def command_catalog(tools, distance_ui):
                 ("Prune", s.pruneSmallWeights, "Prune small skin weights", ""),
                 ("Mirror +X", partial(s.mirrorSkin, "x", "+"), "", ""),
                 ("Mirror -X", partial(s.mirrorSkin, "x", "-"), "", ""),
+                ("Smart Mirror", s.smartMirrorSkin, "Experimental influence mirror; choose source +X or -X", ""),
                 ("Clear Weight", s.ClearWeight, "", ""),
                 ("Clear Skins", s.clearSkin, "Unbind skinClusters across the scene", "danger"),
             ]),
