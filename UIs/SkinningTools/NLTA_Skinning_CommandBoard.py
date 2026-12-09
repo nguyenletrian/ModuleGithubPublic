@@ -5,7 +5,7 @@ Adaptive multi-column regions use compact vertical action grids. This UI
 handles presentation, search and density; rig algorithms remain
 in the existing NLTA libraries.
 """
-from functools import partial
+from functools import partial, wraps
 
 import maya.cmds as cmds
 import maya.OpenMayaUI as omui
@@ -16,6 +16,18 @@ try:
 except ImportError:
     from PySide2 import QtCore, QtGui, QtWidgets
     from shiboken2 import wrapInstance
+
+
+def _undo_action(fn):
+    """Group synchronous UI operations; never hold a chunk across timers."""
+    @wraps(fn)
+    def run(*args, **kwargs):
+        cmds.undoInfo(openChunk=True, chunkName="NLTA Skinning " + fn.__name__)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            cmds.undoInfo(closeChunk=True)
+    return run
 
 
 _BOARD = None
@@ -973,6 +985,7 @@ class InfluencePanel(QtWidgets.QFrame):
         self._pending_context_action = (self.skin, joint, action)
         self._context_timer.start(0)
 
+    @_undo_action
     def _apply_influence_action(self):
         request = self._pending_context_action
         self._pending_context_action = None
@@ -1039,6 +1052,7 @@ class InfluencePanel(QtWidgets.QFrame):
         self._pending_locks[joint] = item.checkState(1) == QtCore.Qt.Checked
         self._lock_timer.start(0)
 
+    @_undo_action
     def _apply_pending_locks(self):
         """Commit checked states after the native Qt itemChanged signal unwinds."""
         queued = self._pending_locks
@@ -1062,6 +1076,7 @@ class InfluencePanel(QtWidgets.QFrame):
         finally:
             self._editing_locks = False
 
+    @_undo_action
     def change_locks(self, mode, selected_only):
         # A batch operation supersedes pending individual checkbox changes.
         self._lock_timer.stop()
@@ -1085,6 +1100,7 @@ class InfluencePanel(QtWidgets.QFrame):
         finally:
             self._editing_locks = False
 
+    @_undo_action
     def change_active_influence(self, item, previous):
         """A click/keyboard selection switches Maya's active paint influence."""
         if (self._populating or self._syncing or self._editing_locks
@@ -1532,6 +1548,18 @@ class SkinningBoard(QtWidgets.QWidget):
             QtCore.Qt.DownArrow if expanded else QtCore.Qt.RightArrow)
 
     def dispatch(self, action_id, callback):
+        # New scene flushes Maya's undo queue; do not wrap it or window launchers.
+        if action_id in ("files/io/Export Scene", "paint/helpers/Transfer",
+                         "paint/helpers/Eye Lid", "paint/helpers/Graph Skinning",
+                         "curve/curve/Draw Curve"):
+            return self._dispatch_action(action_id, callback)
+        return self._dispatch_undoable(action_id, callback)
+
+    @_undo_action
+    def _dispatch_undoable(self, action_id, callback):
+        return self._dispatch_action(action_id, callback)
+
+    def _dispatch_action(self, action_id, callback):
         # Never enter/re-enter Paint Skin or change its selection submode.
         # Each operation uses the current Maya context and its own inputs.
         try:
