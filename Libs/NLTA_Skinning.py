@@ -1260,7 +1260,7 @@ def _MirrorInfluenceRow(original, reflected, pairs, neutral, maxInfluences=0):
     for src, dst in pairs:
         values[dst] = reflected[src]
 
-    # Only center/neutral influences can absorb the remaining budget.
+    # Only non-protected influences can absorb the remaining budget.
     # Never normalize a protected source influence down.
     fixed = sum(value for i, value in enumerate(values) if i not in neutral)
     remaining = 1.0 - fixed
@@ -1290,48 +1290,95 @@ def _MirrorInfluenceRow(original, reflected, pairs, neutral, maxInfluences=0):
     return values
 
 
-def _SmartMirrorPlan(points, mapping, selected, rows, influenceMap, influencePairs,
-                     axisIndex, direction, maxInfluences=0):
-    """Mirror a selected source region, including its cross-plane overlap."""
-    tolerance = 1e-8
-    side = 1 if direction == "+" else -1
-    neutral = {i for i, j in enumerate(influenceMap) if i == j}
-    changes, conflicts, skipped = {}, set(), set()
-    for vertex in sorted(selected):
-        partner = mapping.get(vertex)
-        if partner is None or mapping.get(partner) != vertex:
-            skipped.add(vertex)
+def _SmartMirrorSamples(inputMesh, points, faces, selected, axisIndex):
+    """Sample the reflected selection on the original mesh surface."""
+    from collections import defaultdict
+    from math import sqrt
+
+    spans = [max(p[k] for p in points) - min(p[k] for p in points) for k in range(3)]
+    tolerance = max(max(spans) * 0.00001, 1e-7)
+    grid = defaultdict(list)
+    edgeSize = [0.0] * len(points)
+
+    def cell(point):
+        return tuple(int(round(value / tolerance)) for value in point)
+
+    for i, point in enumerate(points):
+        grid[cell(point)].append(i)
+    for face in faces:
+        for a, b in zip(face, face[1:] + face[:1]):
+            length = sqrt(sum((points[a][k] - points[b][k]) ** 2 for k in range(3)))
+            edgeSize[a] = max(edgeSize[a], length)
+            edgeSize[b] = max(edgeSize[b], length)
+
+    low = [min(points[i][k] for i in selected) for k in range(3)]
+    high = [max(points[i][k] for i in selected) for k in range(3)]
+    intersector = om.MMeshIntersector()
+    intersector.create(inputMesh.object(), om.MMatrix())
+    samples = {}
+    for vertex, point in enumerate(points):
+        reflected = list(point)
+        reflected[axisIndex] *= -1.0
+        # Do not project distant parts of the mesh onto the selected patch.
+        limit = max(tolerance, edgeSize[vertex] * 0.5)
+        if any(reflected[k] < low[k] - tolerance or reflected[k] > high[k] + tolerance
+               for k in range(3)):
             continue
-        if partner in selected:
-            # Both vertices are in the source region: preserve source columns.
-            values = _MirrorInfluenceRow(rows[vertex], rows[partner], influencePairs,
-                                         neutral, maxInfluences)
-            if values is None:
-                conflicts.add(vertex)
-            else:
-                changes[vertex] = (values, None)
-        elif side * points[vertex][axisIndex] >= -tolerance:
-            # A normal-side selected vertex may write to its unselected partner.
-            original = rows[vertex]
-            values = [0.0] * len(original)
-            valid = abs(sum(original) - 1.0) <= tolerance
-            for i, weight in enumerate(original):
-                j = influenceMap[i]
-                if j is None:
-                    if abs(weight) > tolerance:
-                        valid = False
-                else:
-                    values[j] += weight
-            if maxInfluences and sum(v > tolerance for v in values) > maxInfluences:
-                valid = False
-            if not valid or abs(sum(values) - 1.0) > tolerance:
-                conflicts.add(partner)
-            else:
-                changes[partner] = (values, vertex)
-        else:
-            # Cross-plane source vertices must have a partner in the selection.
-            skipped.add(vertex)
-    return changes, conflicts, skipped
+        x, y, z = cell(reflected)
+        hits = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for i in grid.get((x + dx, y + dy, z + dz), ()):
+                        d2 = sum((points[i][k] - reflected[k]) ** 2 for k in range(3))
+                        if d2 <= tolerance * tolerance:
+                            hits.append((d2, i))
+        hits.sort()
+        if hits:
+            # A coincident unselected vertex or ambiguous shell must not receive
+            # an arbitrary source value.
+            if len(hits) > 1 and hits[1][0] - hits[0][0] <= tolerance * tolerance * 0.01:
+                continue
+            source = hits[0][1]
+            if source in selected:
+                samples[vertex] = [(source, 1.0)]
+            continue
+        hit = intersector.getClosestPoint(om.MPoint(*reflected), limit)
+        if hit is None:
+            continue
+        triangle = inputMesh.getPolygonTriangleVertices(hit.face, hit.triangle)
+        u, v = hit.barycentricCoords
+        coefficients = [max(0.0, u), max(0.0, v), max(0.0, 1.0 - u - v)]
+        contributors = [(i, value) for i, value in zip(triangle, coefficients) if value > 1e-7]
+        if not contributors or any(i not in selected for i, _ in contributors):
+            continue
+        total = sum(value for _, value in contributors)
+        samples[vertex] = [(i, value / total) for i, value in contributors]
+    return samples
+
+
+def _SmartMirrorPlan(samples, selected, rows, influenceMap, influencePairs, maxInfluences=0):
+    """Copy only active source influence fields to their opposite columns."""
+    active = [(src, dst) for src, dst in influencePairs
+              if any(rows[i][src] > 1e-8 for i in selected)]
+    if not active:
+        return {}, set(), 0
+    # Preserve all directional source columns and unresolved influences.
+    protected = {src for src, _ in influencePairs} | {
+        i for i, j in enumerate(influenceMap) if j is None}
+    destinations = {dst for _, dst in active}
+    neutral = set(range(len(influenceMap))) - protected - destinations
+    changes, conflicts = {}, set()
+    for vertex, contributors in sorted(samples.items()):
+        original = rows[vertex]
+        reflected = [sum(rows[i][j] * coefficient for i, coefficient in contributors)
+                     for j in range(len(original))]
+        values = _MirrorInfluenceRow(original, reflected, active, neutral, maxInfluences)
+        if values is None:
+            conflicts.add(vertex)
+        elif any(abs(a - b) > 1e-10 for a, b in zip(original, values)):
+            changes[vertex] = values
+    return changes, conflicts, len(active)
 
 
 def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
@@ -1360,77 +1407,39 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
         cursor += count
 
     axisIndex = {"x": 0, "y": 1, "z": 2}[axis]
-    _, mapping = _MirrorTopologyPairs(points, faces, axisIndex)
     selected = {int(item.rsplit("[", 1)[1][:-1]) for item in components}
-    if any(i < 0 or i >= len(points) for i in selected):
+    if not selected or any(i < 0 or i >= len(points) for i in selected):
         cmds.warning("Smart Mirror: invalid vertex selection.")
         return False
-    # Exact reciprocal position matches supplement topology for partial shells.
-    from collections import defaultdict
-    spans = [max(p[k] for p in points) - min(p[k] for p in points) for k in range(3)]
-    tolerance = max(max(spans) * 0.0001, 1e-7)
-    grid = defaultdict(list)
-
-    def cell(p):
-        return tuple(int(round(p[k] / tolerance)) for k in range(3))
-
-    for i, point in enumerate(points):
-        grid[cell(point)].append(i)
-
-    def nearest(i):
-        p = list(points[i])
-        p[axisIndex] *= -1.0
-        x, y, z = cell(p)
-        hits = []
-        limit = tolerance * tolerance
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    for j in grid.get((x + dx, y + dy, z + dz), ()):
-                        d = sum((p[k] - points[j][k]) ** 2 for k in range(3))
-                        if d <= limit:
-                            hits.append((d, j))
-        hits.sort()
-        if hits and (len(hits) == 1 or hits[1][0] - hits[0][0] > limit * 0.01):
-            return hits[0][1]
-        return None
-
-    for i in sorted(selected):
-        if i in mapping:
-            continue
-        j = nearest(i)
-        if j is not None and j not in mapping and nearest(j) == i:
-            mapping[i], mapping[j] = j, i
-
+    # Reflect the complete selected field, including vertices beyond the plane.
+    samples = _SmartMirrorSamples(inputMesh, points, faces, selected, axisIndex)
+    if not samples:
+        cmds.warning("Smart Mirror: no reflected surface samples. No weights changed.")
+        return False
     influences, influenceMap = _MirrorInfluenceIndices(skinFn)
     influencePairs = _MirrorInfluenceSides(skinFn, skin, influenceMap, axisIndex, direction)
     if not influencePairs:
         cmds.warning("Smart Mirror: no reliable directional influence pairs. No weights changed.")
         return False
-    readIds = sorted(selected | {mapping[i] for i in selected if i in mapping})
+    readIds = sorted(selected | set(samples))
     comp = CreateVertexComponent(readIds)
     weights, influenceCount = skinFn.getWeights(dag, comp)
-    blend = skinFn.getBlendWeights(dag, comp)
     rows = {i: list(weights[row * influenceCount:(row + 1) * influenceCount])
             for row, i in enumerate(readIds)}
-    blendRows = dict(zip(readIds, blend))
     maintain = cmds.getAttr(skin + ".maintainMaxInfluences")
     maximum = cmds.getAttr(skin + ".maxInfluences") if maintain else 0
-    plan, conflicts, skipped = _SmartMirrorPlan(points, mapping, selected, rows,
-                                                influenceMap, influencePairs, axisIndex,
-                                                direction, maximum)
-    changes = [(vertex, values, source) for vertex, (values, source) in sorted(plan.items())
-               if any(abs(a - b) > 1e-10 for a, b in zip(rows[vertex], values))
-               or (source is not None and abs(blendRows[vertex] - blendRows[source]) > 1e-10)]
-    if skipped:
-        cmds.warning("Smart Mirror: {} selected vertices have no reliable partner or cross-plane partner "
-                     "outside selection. Left unchanged.".format(len(skipped)))
+    plan, conflicts, activeCount = _SmartMirrorPlan(samples, selected, rows, influenceMap,
+                                                    influencePairs, maximum)
+    if not activeCount:
+        cmds.warning("Smart Mirror: selection has no weights on the chosen source influences.")
+        return False
+    changes = sorted(plan.items())
     if conflicts:
-        cmds.warning("Smart Mirror: {} vertices have insufficient weight budget, missing influences, "
-                     "unnormalized weights or exceed Max Influences. Left unchanged.".format(len(conflicts)))
+        cmds.warning("Smart Mirror: {} vertices have insufficient weight budget, unnormalized "
+                     "weights or exceed Max Influences. Left unchanged.".format(len(conflicts)))
     if not changes:
         print("[Smart Mirror] No weights changed.")
-        return not (conflicts or skipped)
+        return not conflicts
 
     # Native commands keep Undo working. Read all source weights before writes.
     locks = {name: cmds.getAttr(name + ".liw") for name in influences
@@ -1443,13 +1452,10 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
         cmds.setAttr(skin + ".normalizeWeights", 0)
         cmds.setAttr(skin + ".maintainMaxInfluences", 0)
         groups = {}
-        for vertex, values, source in changes:
+        for vertex, values in changes:
             groups.setdefault(tuple(values), []).append("{}.vtx[{}]".format(mesh, vertex))
         for values, targets in groups.items():
             cmds.skinPercent(skin, targets, tv=list(zip(influences, values)), normalize=False)
-        for vertex, _, source in changes:
-            if source is not None:
-                cmds.setAttr("{}.blendWeights[{}]".format(skin, vertex), blendRows[source])
     finally:
         try:
             cmds.setAttr(skin + ".normalizeWeights", normalize)
@@ -1459,8 +1465,8 @@ def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
         finally:
             cmds.undoInfo(closeChunk=True)
     # Keep the original selection for repeatable Smart Mirror operations.
-    print("[Smart Mirror] {} | {} selected | {} changed | {} conflicts | {} skipped".format(
-        direction + axis.upper(), len(selected), len(changes), len(conflicts), len(skipped)))
+    print("[Smart Mirror Field] {} | {} selected | {} reflected | {} active pairs | {} changed | {} conflicts".format(
+        direction + axis.upper(), len(selected), len(samples), activeCount, len(changes), len(conflicts)))
     return True
 
 
