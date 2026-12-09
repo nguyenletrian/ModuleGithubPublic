@@ -182,7 +182,7 @@ def ImportVertexsPositionSingle(json_path, target_mesh=None, space_override=None
             mpoints.append(om.MPoint(x, y, z))
 
 
-        fn_mesh.setPoints(mpoints, space_enum)
+        NLTA_OpenMaya.SetMeshPointsUndoable(fn_mesh, mpoints, space_enum)
 
         print(">> Import xong vertex positions into '{}' ({} space) from {}".format(mesh, space, json_path))
         return mesh
@@ -226,7 +226,7 @@ def ImportVertexsPositionSingle(jsonPath, targetMesh=None, spaceOverride=None):
     for pos in positions:
         points.append(om.MPoint(pos[0], pos[1], pos[2]))
 
-    fnMesh.setPoints(points, spaceEnum)
+    NLTA_OpenMaya.SetMeshPointsUndoable(fnMesh, points, spaceEnum)
 
     print("Import Vertex Positions: {}".format(mesh))
     return mesh
