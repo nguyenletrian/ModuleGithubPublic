@@ -1007,6 +1007,321 @@ def setMiddleWeight(*arr):
     component()
     cmds.select(vertices, r=True)
 
+
+def _MirrorTopologyPairs(points, faces, axisIndex):
+    """Build a reversible vertex map from geometric seeds and face topology."""
+    from collections import defaultdict, deque
+
+    def edge(a, b):
+        return (min(a, b), max(a, b))
+
+    edges = defaultdict(list)
+    neighbours = defaultdict(set)
+    faceEdges = []
+    for fid, face in enumerate(faces):
+        loop = []
+        for a, b in zip(face, face[1:] + face[:1]):
+            key = edge(a, b)
+            edges[key].append(fid)
+            neighbours[a].add(b)
+            neighbours[b].add(a)
+            loop.append(key)
+        faceEdges.append(loop)
+
+    # Exact/near-exact positions are only seeds, never final vertex partners.
+    # Scale the tolerance with the mesh, not Maya's UI linear unit.
+    spans = [max(p[k] for p in points) - min(p[k] for p in points) for k in range(3)]
+    tolerance = max(max(spans) * 0.0001, 1e-7)
+    grid = defaultdict(list)
+
+    def cell(p):
+        return tuple(int(round(p[k] / tolerance)) for k in range(3))
+
+    for i, p in enumerate(points):
+        grid[cell(p)].append(i)
+    nearest = {}
+    limit = tolerance * tolerance
+    for i, p in enumerate(points):
+        reflected = list(p)
+        reflected[axisIndex] *= -1.0
+        x, y, z = cell(reflected)
+        hits = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for j in grid.get((x + dx, y + dy, z + dz), ()):
+                        if len(neighbours[i]) != len(neighbours[j]):
+                            continue
+                        d = sum((points[j][k] - reflected[k]) ** 2 for k in range(3))
+                        if d <= limit:
+                            hits.append((d, j))
+        hits.sort()
+        if hits and (len(hits) == 1 or hits[1][0] - hits[0][0] > limit * 0.01):
+            nearest[i] = hits[0][1]
+    anchors = {i: j for i, j in nearest.items() if nearest.get(j) == i}
+
+    def walk(a, b, va, vb):
+        # Reflection reverses face winding. Walk both shells across matching edges.
+        vertexMap, faceMap = {}, {}
+        queue = deque([(a, b, va, vb)])
+        while queue:
+            fa, fb, u, v = queue.popleft()
+            if fa in faceMap or fb in faceMap:
+                if faceMap.get(fa) != fb or faceMap.get(fb) != fa or vertexMap.get(u) != v:
+                    return None
+                continue
+            aa, bb = faces[fa], faces[fb]
+            if len(aa) != len(bb) or len(aa) < 3:
+                return None
+            ia, ib = aa.index(u), bb.index(v)
+            pairs = [(aa[(ia + k) % len(aa)], bb[(ib - k) % len(bb)]) for k in range(len(aa))]
+            faceMap[fa], faceMap[fb] = fb, fa
+            for i, j in pairs:
+                if vertexMap.get(i, j) != j or vertexMap.get(j, i) != i:
+                    return None
+                vertexMap[i], vertexMap[j] = j, i
+            for (i, j), (ni, nj) in zip(pairs, pairs[1:] + pairs[:1]):
+                ea, eb = edges[edge(i, ni)], edges[edge(j, nj)]
+                if len(ea) != len(eb) or len(ea) > 2:
+                    return None
+                if len(ea) == 2:
+                    na = ea[1] if ea[0] == fa else ea[0]
+                    nb = eb[1] if eb[0] == fb else eb[0]
+                    queue.append((na, nb, i, j))
+        return vertexMap
+
+    # Group connected faces so disconnected mirrored shells are supported.
+    remaining = set(range(len(faces)))
+    shells = []
+    while remaining:
+        first = min(remaining)
+        remaining.remove(first)
+        shell, queue = [first], deque([first])
+        while queue:
+            fid = queue.popleft()
+            for e in faceEdges[fid]:
+                for other in edges[e]:
+                    if other in remaining:
+                        remaining.remove(other)
+                        shell.append(other)
+                        queue.append(other)
+        shells.append(shell)
+
+    mapping = {}
+    for shell in shells:
+        if any(v in mapping for v in faces[shell[0]]):
+            continue
+        seeds = []
+        for fa in shell:
+            face = faces[fa]
+            for u, n in zip(face, face[1:] + face[:1]):
+                v, m = anchors.get(u), anchors.get(n)
+                if v is None or m is None or v == m:
+                    continue
+                for fb in edges.get(edge(v, m), ()):
+                    other = faces[fb]
+                    if len(other) != len(face) or other[(other.index(v) - 1) % len(other)] != m:
+                        continue
+                    # Prefer seeds supported by more anchors and a real center seam.
+                    start, end = face.index(u), other.index(v)
+                    support = sum(anchors.get(face[(start + k) % len(face)]) ==
+                                  other[(end - k) % len(other)] for k in range(len(face)))
+                    seam = int(u == v and n == m)
+                    seeds.append((-support, -seam, fa, fb, u, v))
+        best, bestScore, ambiguous = None, -1, False
+        tested = set()
+        for _, _, fa, fb, u, v in sorted(seeds):
+            key = (fa, fb, u, v)
+            if key in tested:
+                continue
+            if best is not None and best.get(u) == v:
+                # A matching anchor alone is not enough to skip a distinct face alignment.
+                other = faces[fb]
+                if all(best.get(a) == other[(other.index(v) - k) % len(other)]
+                       for k, a in enumerate(faces[fa][faces[fa].index(u):] + faces[fa][:faces[fa].index(u)])):
+                    continue
+            tested.add(key)
+            candidate = walk(fa, fb, u, v)
+            if candidate is not None and not any(i in mapping for i in candidate):
+                score = sum(anchors.get(i) == j for i, j in candidate.items())
+                if score > bestScore:
+                    best, bestScore, ambiguous = candidate, score, False
+                elif score == bestScore and candidate != best:
+                    ambiguous = True
+            if len(tested) >= 16:
+                break
+        if best is not None and not ambiguous:
+            mapping.update(best)
+
+    # Cut the topological center seam. Determine direction once per paired
+    # region, so individual crossing vertices never change their logical side.
+    remaining = {i for i, j in mapping.items() if i != j}
+    regions, regionOf = [], {}
+    while remaining:
+        first = min(remaining)
+        remaining.remove(first)
+        region, queue = [], deque([first])
+        rid = len(regions)
+        while queue:
+            i = queue.popleft()
+            region.append(i)
+            regionOf[i] = rid
+            for j in neighbours[i]:
+                if j in remaining and mapping[i] != j:
+                    remaining.remove(j)
+                    queue.append(j)
+        regions.append(region)
+
+    pairs = []
+    for rid, region in enumerate(regions):
+        opposite = {regionOf[mapping[i]] for i in region}
+        if len(opposite) != 1:
+            continue
+        other = next(iter(opposite))
+        if other == rid or other < rid or len(regions[other]) != len(region):
+            continue
+        if any(regionOf[mapping[i]] != rid for i in regions[other]):
+            continue
+        vote = 0
+        for i in region:
+            delta = points[i][axisIndex] - points[mapping[i]][axisIndex]
+            vote += int(delta > tolerance) - int(delta < -tolerance)
+        if not vote:
+            continue
+        pairs.extend((i, mapping[i]) if vote > 0 else (mapping[i], i) for i in region)
+    return pairs, mapping
+
+
+def _MirrorInfluenceIndices(skinFn):
+    influences = [dag.fullPathName() for dag in skinFn.influenceObjects()]
+    leaves = [name.rsplit("|", 1)[-1] for name in influences]
+    labels = []
+    for name in influences:
+        if cmds.nodeType(name) == "joint":
+            side = cmds.getAttr(name + ".side")
+            typ = cmds.getAttr(name + ".type")
+            label = cmds.getAttr(name + ".otherType") if typ == 18 else ""
+            labels.append((side, typ, label))
+        else:
+            labels.append((0, 0, ""))
+    mapping = []
+    for i, leaf in enumerate(leaves):
+        namespace, sep, base = leaf.rpartition(":")
+        mirrored = NLTA_General.GetMirrorName(base)
+        candidates = []
+        if mirrored != base:
+            target = namespace + sep + mirrored
+            candidates = [j for j, name in enumerate(leaves) if name == target]
+        side, typ, label = labels[i]
+        if not candidates and side in (1, 2) and typ:
+            candidates = [j for j, value in enumerate(labels)
+                          if value == (3 - side, typ, label)
+                          and leaves[j].rpartition(":")[0] == namespace]
+        if len(candidates) == 1:
+            mapping.append(candidates[0])
+        elif mirrored != base or side in (1, 2):
+            mapping.append(None)
+        else:
+            mapping.append(i)
+    for i, j in enumerate(tuple(mapping)):
+        if j is not None and mapping[j] != i:
+            mapping[i] = None
+    return influences, mapping
+
+
+def _MirrorSkinTopology(mesh, skin, axis, direction, components, paintSkin):
+    dag = NLTA_OpenMaya.GetDagPath(_SkinGeometryShape(mesh))
+    skinFn = getSkinClusterFn(skin)
+    meshFn = om.MFnMesh(dag)
+    # Use the actual skinCluster input, not the currently posed output mesh.
+    dep = om.MFnDependencyNode(skinFn.object())
+    index = skinFn.indexForOutputShape(dag.node())
+    inputPlug = dep.findPlug("input", False).elementByLogicalIndex(index)
+    inputMesh = om.MFnMesh(inputPlug.child(dep.attribute("inputGeometry")).asMObject())
+    counts, ids = inputMesh.getVertices()
+    outCounts, outIds = meshFn.getVertices()
+    if list(counts) != list(outCounts) or list(ids) != list(outIds):
+        cmds.warning("Mirror Skin: skin input/output topology differs. No weights changed.")
+        return False
+    points = [(p.x, p.y, p.z) for p in inputMesh.getPoints(om.MSpace.kObject)]
+    if not points:
+        return False
+    faces, cursor = [], 0
+    for count in counts:
+        faces.append(list(ids[cursor:cursor + count]))
+        cursor += count
+
+    pairs, mapping = _MirrorTopologyPairs(points, faces, {"x": 0, "y": 1, "z": 2}[axis])
+    selected = {int(item.rsplit("[", 1)[1][:-1]) for item in components}
+    if selected:
+        pairs = [(a, b) for a, b in pairs if a in selected or b in selected]
+    if direction == "-":
+        pairs = [(b, a) for a, b in pairs]
+    if not pairs:
+        cmds.warning("Mirror Skin: no reliable topology pairs. No weights changed.")
+        return False
+    covered = {i for pair in pairs for i in pair}
+    wanted = selected or set(range(len(points)))
+    skipped = wanted - covered - {i for i, j in mapping.items() if i == j}
+    if skipped:
+        cmds.warning("Mirror Skin: {} vertices without reliable pairs were left unchanged.".format(len(skipped)))
+
+    influences, influenceMap = _MirrorInfluenceIndices(skinFn)
+    sourceIds = sorted({a for a, _ in pairs})
+    sourceComp = CreateVertexComponent(sourceIds)
+    weights, influenceCount = skinFn.getWeights(dag, sourceComp)
+    blend = skinFn.getBlendWeights(dag, sourceComp)
+    rows = {i: row for row, i in enumerate(sourceIds)}
+    changes = []
+    for a, b in pairs:
+        row = rows[a]
+        values = [0.0] * influenceCount
+        for i in range(influenceCount):
+            weight = weights[row * influenceCount + i]
+            j = influenceMap[i]
+            if j is None:
+                if abs(weight) > 1e-8:
+                    cmds.warning("Mirror Skin: missing mirrored influence {}. No weights changed.".format(influences[i]))
+                    return False
+            else:
+                values[j] += weight
+        changes.append((b, values, blend[row]))
+
+    # Native commands keep Undo working. Snapshot all source rows before writes.
+    locks = {name: cmds.getAttr(name + ".liw") for name in influences
+             if cmds.objExists(name + ".liw") and cmds.getAttr(name + ".liw")}
+    normalize = cmds.getAttr(skin + ".normalizeWeights")
+    maintain = cmds.getAttr(skin + ".maintainMaxInfluences")
+    cmds.undoInfo(openChunk=True, chunkName="NLTA Mirror Skin Topology")
+    try:
+        for name in locks:
+            cmds.setAttr(name + ".liw", 0)
+        cmds.setAttr(skin + ".normalizeWeights", 0)
+        cmds.setAttr(skin + ".maintainMaxInfluences", 0)
+        groups = {}
+        for vertex, values, blendWeight in changes:
+            groups.setdefault(tuple(values), []).append("{}.vtx[{}]".format(mesh, vertex))
+        for values, vertices in groups.items():
+            cmds.skinPercent(skin, vertices, tv=list(zip(influences, values)), normalize=False)
+        for vertex, _, blendWeight in changes:
+            cmds.setAttr("{}.blendWeights[{}]".format(skin, vertex), blendWeight)
+    finally:
+        try:
+            cmds.setAttr(skin + ".normalizeWeights", normalize)
+            cmds.setAttr(skin + ".maintainMaxInfluences", maintain)
+            for name, value in locks.items():
+                cmds.setAttr(name + ".liw", value)
+        finally:
+            cmds.undoInfo(closeChunk=True)
+    if not paintSkin and selected:
+        cmds.select(["{}.vtx[{}]".format(mesh, i) for i in sorted(covered | selected)], r=True)
+    print("[Mirror Skin Topology] {} -> {} | {} vertices | {} unmatched".format(
+        "+" + axis.upper() if direction == "+" else "-" + axis.upper(),
+        "-" + axis.upper() if direction == "+" else "+" + axis.upper(),
+        len(changes), len(skipped)))
+    return True
+
+
 def mirrorSkin(axis, neg_pos, *arr):
     """Mirror selected vertices, or the whole skinned mesh when none are selected.
 
@@ -1077,6 +1392,9 @@ def mirrorSkin(axis, neg_pos, *arr):
     if not skin:
         cmds.warning("No skinCluster found on {}.".format(mesh))
         return False
+
+    if axis == "x":
+        return _MirrorSkinTopology(mesh, skin, axis, neg_pos, components, paint_skin)
 
     options = dict(sourceSkin=skin, destinationSkin=skin,
                    mirrorMode=faces[axis], mirrorInverse=(neg_pos == "-"),
