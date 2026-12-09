@@ -6,7 +6,7 @@ import maya.api.OpenMaya as om
 import maya.api.OpenMayaAnim as oma
 
 
-import NLTA_General,NLTA_Mesh,NLTA_Axis
+import NLTA_General,NLTA_Mesh,NLTA_Axis,NLTA_OpenMaya
 for module in [NLTA_General,NLTA_Mesh,NLTA_Axis]:
     try:
         importlib.reload(module)
@@ -299,21 +299,10 @@ def _copySkinSelected(sourceSkin, targetSkin, targetMesh, vertices):
             component, weights, blendWeights, count = backup
 
             # MFnSkinCluster.setWeights dùng physical indices.
-            influenceIds = om.MIntArray(range(count))
 
-            skinFn.setWeights(
-                meshPath,
-                component,
-                influenceIds,
-                weights,
-                normalize=False
-            )
+            NLTA_OpenMaya.SetSkinWeightsUndoable(meshPath, skinFn, component, weights)
 
-            skinFn.setBlendWeights(
-                meshPath,
-                component,
-                blendWeights
-            )
+            NLTA_OpenMaya.SetBlendWeightsUndoable(meshPath, skinFn, component, blendWeights)
 
     print(
         "Paste Proxy completed: {} vertices".format(
