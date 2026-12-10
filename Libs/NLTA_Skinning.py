@@ -544,7 +544,60 @@ def singleUnlock(objs, *arr):
             cmds.setAttr(joint + ".liw", 0 if joint in unlock_set else 1)
     return [joint for joint in joints if joint in unlock_set]
 
+def UnlockObjectSelection():
+    # Explicit object-mode joint + mesh selection takes precedence.
+    if not cmds.selectMode(q=True, o=True):
+        return None
+    selected = cmds.ls(sl=True, l=True) or []
+    joints = cmds.ls(selected, type="joint", l=True) if selected else []
+    if not joints:
+        return None
+    meshes = {}
+    for obj in selected:
+        if obj in joints or "." in obj:
+            continue
+        data = GetSkinData(obj)
+        if data["skinCluster"]:
+            meshes[data["mesh"]] = data
+    if not meshes:
+        return None
+    if len(meshes) != 1:
+        cmds.warning("Unlock: select one skinned mesh and its joints.")
+        return False
+    data = next(iter(meshes.values()))
+    skin = data["skinCluster"]
+    bound = data["joints"]
+    selectedBound = {joint for joint in joints if joint in bound}
+    if not selectedBound:
+        cmds.warning("Unlock: none of the selected joints are bound to " + data["mesh"])
+        return False
+
+    changes = []
+    for joint in bound:
+        attr = joint + ".liw"
+        if not cmds.objExists(attr):
+            continue
+        value = int(joint not in selectedBound)
+        if cmds.getAttr(attr) != value:
+            if not cmds.getAttr(attr, settable=True):
+                cmds.warning("Unlock: cannot change " + attr)
+                return False
+            changes.append((attr, value))
+
+    cmds.undoInfo(openChunk=True, chunkName="NLTA Unlock Selected Joints")
+    try:
+        for attr, value in changes:
+            cmds.setAttr(attr, value)
+        _SetSkinSession(data["mesh"], skin)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+    return True
+
+
 def unlock(*arr):
+    result = UnlockObjectSelection()
+    if result is not None:
+        return result
     selected_joints = cmds.ls(sl=True, type="joint", long=True) or []
     session = EnsureSkinSession()
     if not session:
