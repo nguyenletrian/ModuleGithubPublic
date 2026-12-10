@@ -124,7 +124,7 @@ def command_catalog(tools, distance_ui):
         ("paint", "PAINT & BRUSH", [
             ("locks", "Lock/Unlock", [
                 # Two columns / four rows in the left dock, below Switch.
-                ("Unlock", s.unlock, "Unlock only this joint; lock all other influences", ""),
+                ("Unlock", s.unlock, "Object mode: selected joints + mesh; otherwise highlighted influence. Lock all other influences.", ""),
                 ("Add Unlock", s.addUnlock, "Unlock this joint without changing the others", ""),
                 ("Add Up", s.addUnlockUp, "Unlock this joint and its bound parent", ""),
                 ("Add Down", s.addUnlockDown, "Unlock this joint and its bound child", ""),
@@ -939,7 +939,12 @@ class InfluencePanel(QtWidgets.QFrame):
             self.tree.blockSignals(blocked)
 
     def run_selected_action(self, action):
-        """Apply Influence Locks buttons to the highlighted bound joint."""
+        """Use explicit object selection for Unlock, otherwise the active row."""
+        if action == "unlock":
+            import NLTA_Skinning
+            result = NLTA_Skinning.UnlockObjectSelection()
+            if result is not None:
+                return result
         if not self.skin or not cmds.objExists(self.skin):
             cmds.warning("Choose a skinned mesh first")
             return
