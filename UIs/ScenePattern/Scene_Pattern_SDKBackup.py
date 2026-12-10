@@ -301,13 +301,47 @@ def _write(path, payload):
         json.dump(payload, writer, separators=(",", ":"), allow_nan=False)
 
 
+def _items(payload):
+    """Accept old single-backup JSON and the new ordered item list."""
+    if isinstance(payload, dict):
+        return [payload]
+    if not isinstance(payload, list):
+        raise ValueError("SDK Backup: expected a list of items.")
+    return payload
+
+
+def _combine(items):
+    """Merge shared curves once and preserve the captured offset order."""
+    merged = None
+    seen = set()
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict) or item.get("version") != 1 or not item.get("offsets") or not item.get("graph"):
+            raise ValueError("SDK Backup: Get SDK for item {} first.".format(index))
+        if merged is None:
+            merged = {"version": 1, "units": item["units"], "offsets": [], "graph": {}}
+        if merged["units"] != item["units"]:
+            raise ValueError("SDK Backup: all items must use the same scene units.")
+        for record in item["offsets"]:
+            if record["offset"] in seen:
+                raise ValueError("SDK Backup: duplicate offset: " + record["offset"])
+            seen.add(record["offset"])
+            merged["offsets"].append(record)
+        for node, record in item["graph"].items():
+            if node in merged["graph"] and merged["graph"][node] != record:
+                raise ValueError("SDK Backup: conflicting shared SDK node: " + node)
+            merged["graph"][node] = record
+    if merged is None:
+        raise ValueError("SDK Backup: add and capture at least one item.")
+    return merged
+
+
 def Run(data, *args):
-    return BuildSDK(_read(_path(data)))
+    return BuildSDK(_combine(_items(_read(_path(data)))))
 
 
 def ExportPython(data, *args):
     path = _path(data)
-    payload = _read(path)
+    payload = _combine(_items(_read(path)))
     helpers = (_leaf, _find, _parent, _source, _curve_fn, _units, _set_value,
                _build_curve, _mapped_plug, BuildSDK)
     body = "\n\n".join(inspect.getsource(fn).rstrip() for fn in helpers)
@@ -325,20 +359,19 @@ def ExportPython(data, *args):
     return output
 
 
-def Load(data, listUI, *args):
-    for child in cmds.layout(listUI, q=True, ca=True) or []:
-        cmds.deleteUI(child)
-    path = _path(data)
-    if not os.path.isfile(path):
-        cmds.text(parent=listUI, label="Select SDK offsets and click Get SDK.")
-        return
-    payload = _read(path)
-    for record in payload["offsets"]:
-        cmds.text(parent=listUI, label="Offset: " + _leaf(record["offset"]), align="left")
-        cmds.text(parent=listUI, label="Control: " + _leaf(record["control"]), align="left")
-        cmds.text(parent=listUI, label="SDK: " + ", ".join(record["outputs"]), align="left")
-        cmds.separator(parent=listUI, height=8)
+# Keep open form data when NLTA_General.LoadModule reloads this module.
+if "_ITEMS_BY_LIST" not in globals():
+    _ITEMS_BY_LIST = {}
+
+
+def _summary(payload):
+    if not payload:
+        return "Select SDK offsets, then click Get SDK."
     lines = []
+    for record in payload["offsets"]:
+        lines.extend(("Offset: " + _leaf(record["offset"]),
+                      "Control: " + _leaf(record["control"]),
+                      "Driven: " + ", ".join(record["outputs"]), ""))
     for node, record in payload["graph"].items():
         if "curve" not in record:
             continue
@@ -346,38 +379,73 @@ def Load(data, listUI, *args):
         lines.append("Driver: " + record["inputs"]["input"].get("source", "(constant)"))
         lines.extend("  {} -> {}".format(key["input"], key["value"])
                      for key in record["curve"]["keys"])
-    cmds.scrollField(parent=listUI, editable=False, wordWrap=True,
-                     text="\n".join(lines), height=220, width=370)
+    return "\n".join(lines)
+
+
+def _number_items(listUI):
+    for index, item in enumerate(_ITEMS_BY_LIST.get(listUI, []), 1):
+        cmds.frameLayout(item["frame"], e=True, label="Item {:02d}".format(index))
+
+
+def Add(listUI, payload=None, *args):
+    rows = _ITEMS_BY_LIST.setdefault(listUI, [])
+    frame = cmds.frameLayout(parent=listUI, label="SDK Item", collapsable=True,
+                             collapse=False, marginWidth=4, marginHeight=4)
+    column = cmds.columnLayout(parent=frame, adjustableColumn=True)
+    item = {"frame": frame, "payload": payload}
+    item["summary"] = cmds.scrollField(parent=column, editable=False, wordWrap=True,
+                                      text=_summary(payload), height=170, width=365)
+
+    def capture(*args):
+        selected = cmds.ls(selection=True, long=True) or []
+        item["payload"] = CaptureSDK(selected)
+        cmds.scrollField(item["summary"], e=True, text=_summary(item["payload"]))
+
+    def remove(*args):
+        rows.remove(item)
+        cmds.deleteUI(frame)
+        _number_items(listUI)
+
+    buttons = cmds.rowColumnLayout(parent=column, numberOfColumns=2)
+    cmds.button(parent=buttons, label="Get SDK", width=175, c=capture)
+    cmds.button(parent=buttons, label="X", width=175, c=remove)
+    rows.append(item)
+    _number_items(listUI)
+    cmds.setParent(listUI)
+
+
+def Load(data, listUI, *args):
+    for child in cmds.layout(listUI, q=True, ca=True) or []:
+        cmds.deleteUI(child)
+    _ITEMS_BY_LIST[listUI] = []
+    path = _path(data)
+    if os.path.isfile(path):
+        for item in _items(_read(path)):
+            Add(listUI, item)
+
+
+def Save(data, listUI, *args):
+    records = [item["payload"] for item in _ITEMS_BY_LIST.get(listUI, [])]
+    _combine(records)
+    _write(_path(data), records)
+    print("[SDK Backup] Saved {} item(s).".format(len(records)))
+    return records
 
 
 def Form(data, *args):
     ui = NLTA_General.LoadModule("Scene_Form").Create(data)
     listUI = ui["listUI"]
 
-    def capture(*args):
-        payload = CaptureSDK(cmds.ls(selection=True, long=True) or [])
-        _write(_path(data), payload)
-        Load(data, listUI)
+    def save_and_export(*args):
+        Save(data, listUI)
+        return ExportPython(data)
 
-    def export_json(*args):
-        files = cmds.fileDialog2(fileMode=0, dialogStyle=2, fileFilter="JSON (*.json)")
-        if files:
-            _write(files[0], _read(_path(data)))
-
-    def import_json(*args):
-        files = cmds.fileDialog2(fileMode=1, dialogStyle=2, fileFilter="JSON (*.json)")
-        if files:
-            payload = _read(files[0])
-            if payload.get("version") != 1 or not payload.get("offsets") or not payload.get("graph"):
-                raise ValueError("SDK Backup: invalid backup file.")
-            _write(_path(data), payload)
-            Load(data, listUI)
-
-    cmds.rowColumnLayout(numberOfColumns=3, parent=ui["buttonUI"])
-    cmds.button(label="Get SDK / Save", width=125, c=capture)
-    cmds.button(label="Export JSON", width=125, c=export_json)
-    cmds.button(label="Import JSON", width=125, c=import_json)
-    cmds.button(label="Run / Restore", width=125, c=partial(Run, data))
-    cmds.button(label="Export Py", width=125, c=partial(ExportPython, data))
+    buttons = cmds.rowColumnLayout(numberOfColumns=4, parent=ui["buttonUI"])
+    cmds.button(parent=buttons, label="Add", width=100, c=partial(Add, listUI, None))
+    cmds.button(parent=buttons, label="Save", width=100, c=partial(Save, data, listUI))
+    cmds.button(parent=buttons, label="Run", width=100, c=partial(Run, data))
+    export = cmds.button(parent=buttons, label="Export Py", width=100, c=save_and_export)
+    cmds.popupMenu(parent=export, button=3)
+    cmds.menuItem(label="Open Folder", c=lambda *args: os.startfile(os.path.dirname(_path(data))))
     cmds.setParent("..")
     Load(data, listUI)
