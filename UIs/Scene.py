@@ -39,6 +39,7 @@ patterns = {
     "Scene_Pattern_ClearOffset":"Clear Offset",
     "Scene_Pattern_Delete":"Delete",
     "Scene_Pattern_SDK":"SDK",
+    "Scene_Pattern_SDKBackup":"SDK Backup",
     "Scene_Pattern_PoseEditor":"Pose Editor",
     "Scene_Pattern_SDK_2D":"SDK 2D",
     "Scene_Pattern_SDK_Simultaneous2D":"SDK Simultaneous 2D",
