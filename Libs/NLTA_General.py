@@ -336,9 +336,11 @@ def writeTxtFile(url,data,*arr):
 def CreateNamespace(nameSpace,*arr):
     if not cmds.namespace(exists=nameSpace):
         cmds.namespace(add=nameSpace)
-    objs = cmds.ls(selection=True)
+    objs = list(reversed(cmds.ls(selection=True, long=True) or []))
+    # Rename descendants first so their saved DAG paths remain valid.
+    objs.sort(key=lambda obj: obj.count("|"), reverse=True)
     for obj in objs:
-        newName = nameSpace + ":" + obj
+        newName = nameSpace + ":" + obj.rsplit("|", 1)[-1]
         cmds.rename(obj,newName)
 
 def DeleteNamespace(nameSpace,*arr):
