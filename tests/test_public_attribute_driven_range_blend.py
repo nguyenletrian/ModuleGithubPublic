@@ -18,6 +18,40 @@ def scope(**dependencies):
 
 
 class AttributeDrivenRangeBlendTests(unittest.TestCase):
+    def test_suggest_rest_parent_from_fk_hierarchy(self):
+        root = "|Rig|L_CloakCenterRoot_FK"
+        hierarchy = root
+        for number in range(1, 7):
+            fk = "L_CloakCenter{}_FK".format(number)
+            driven = hierarchy + "|" + fk + "_Pos_Uber_att"
+            expected = "L_CloakCenter{}_FK_Pos_Uber_att".format(number - 1) if number > 1 else ""
+            candidate = hierarchy[:hierarchy.rfind("|" + expected) + len(expected) + 1] if expected else ""
+            cmds = SimpleNamespace(
+                listConnections=lambda *args, **kwargs: [driven],
+                ls=lambda name, **kwargs: [driven] if isinstance(name, list) else [candidate],
+                listRelatives=lambda *args, **kwargs: [hierarchy],
+                nodeType=lambda name: "transform")
+            env = scope(cmds=cmds)
+            self.assertEqual(env["suggestRestParent"]("Constraint"), expected)
+            if expected:
+                cmds.ls = lambda name, **kwargs: [driven] if isinstance(name, list) else [candidate, "|Other|" + expected]
+                self.assertEqual(env["suggestRestParent"]("Constraint"), "")
+            hierarchy = driven + "|" + fk + "_Pos_Uber|" + fk + "_Pos|" + fk
+
+    def test_pick_constraint_updates_rest_parent_field(self):
+        values = {}
+        cmds = SimpleNamespace(
+            ls=lambda **kwargs: ["|Rig|Driven|Constraint"],
+            nodeType=lambda name: "parentConstraint",
+            textField=lambda name, **kwargs: values.update({name: kwargs["text"]}))
+        env = scope(cmds=cmds)
+        env["suggestRestParent"] = lambda node: "Previous_FK_Pos_Uber_att"
+        env["pickConstraint"]("constraintField", restField="restField")
+        self.assertEqual(values, {"constraintField": "Constraint", "restField": "Previous_FK_Pos_Uber_att"})
+        env["suggestRestParent"] = lambda node: ""
+        env["pickConstraint"]("constraintField", restField="restField")
+        self.assertEqual(values["restField"], "")
+
     def test_auto_rest_multiple_constraints(self):
         kinds = {"Parent": "parentConstraint", "Position": "pointConstraint",
                  "Rotation": "orientConstraint"}
