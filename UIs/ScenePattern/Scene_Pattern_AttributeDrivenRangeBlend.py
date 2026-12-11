@@ -40,7 +40,37 @@ def _read_saved(data):
     return [normalizeItem(item) for item in saved]
 
 
-def pickConstraint(field, *unused):
+def suggestRestParent(constraint):
+    # Use the previous FK's Uber attachment, before its local FK motion.
+    sources = cmds.listConnections(constraint + ".constraintParentInverseMatrix",
+                                   source=True, destination=False) or []
+    driven = (cmds.ls(sources, long=True) or []) if sources else []
+    if len(driven) != 1:
+        return ""
+    driven = driven[0]
+    if not driven.rsplit("|", 1)[-1].endswith("_FK_Pos_Uber_att"):
+        return ""
+    parents = cmds.listRelatives(driven, parent=True, fullPath=True) or []
+    if len(parents) != 1:
+        return ""
+    parent = parents[0]
+    name = parent.rsplit("|", 1)[-1]
+    if not name.endswith("_FK"):
+        return ""
+    expected = name + "_Pos_Uber_att"
+    ancestors = parent.split("|")[1:]
+    for index in range(len(ancestors) - 2, -1, -1):
+        if ancestors[index] == expected:
+            candidate = "|" + "|".join(ancestors[:index + 1])
+            if cmds.nodeType(candidate) in ("transform", "joint"):
+                # Saved fields use leaf names; never suggest an ambiguous leaf.
+                if cmds.ls(expected, long=True) == [candidate]:
+                    return expected
+            break
+    return ""
+
+
+def pickConstraint(field, *unused, restField=None):
     types = ("parentConstraint", "pointConstraint", "orientConstraint")
     objects = cmds.ls(selection=True, long=True, objectsOnly=True) or []
     selected = [node for node in objects if cmds.nodeType(node) in types]
@@ -50,7 +80,10 @@ def pickConstraint(field, *unused):
     if len(selected) != 1:
         cmds.warning("Driven Range Blend: select one Parent, Point or Orient Constraint.")
         return
-    cmds.textField(field, edit=True, text=selected[0].rsplit("|", 1)[-1])
+    constraint = selected[0]
+    cmds.textField(field, edit=True, text=constraint.rsplit("|", 1)[-1])
+    if restField:
+        cmds.textField(restField, edit=True, text=suggestRestParent(constraint))
 
 
 def _pick_object(field, *unused):
@@ -159,7 +192,8 @@ def AddDriven(row, item=None, *unused):
     item = item or {}
     layout = cmds.columnLayout(parent=row["drivenList"], adjustableColumn=True, rowSpacing=2)
     sub = {"layout": layout}
-    sub["constraint"] = _picker_field(layout, "Constraint", item.get("constraint", ""), pickConstraint)
+    sub["constraint"] = _picker_field(layout, "Constraint", item.get("constraint", ""),
+                                      lambda field, *_: pickConstraint(field, restField=sub["restParent"]))
     sub["restParent"] = _picker_field(layout, "Rest Parent (Optional)", item.get("restParent", ""), pickRestParent)
     cmds.button(parent=layout, label="Remove Driven", height=19, command=partial(removeDriven, row, sub))
     row["drivens"].append(sub)
