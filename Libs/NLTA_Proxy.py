@@ -504,8 +504,14 @@ def EdgesToCurve(*args):
     return curve
 
 def VertsToCurve(*args):
-    sel = cmds.ls(sl=True, fl=True)
-    verts = cmds.filterExpand(sel, sm=31)
+    # Maya can only recover click order if tracking was enabled before selection.
+    if not cmds.selectPref(q=True, trackSelectionOrder=True):
+        cmds.selectPref(trackSelectionOrder=True)
+        cmds.warning("Selection order tracking enabled. Clear and reselect vertices in order, then retry.")
+        return
+    selection = cmds.ls(orderedSelection=True, flatten=True, long=True) or []
+    # Filter in place: do not regroup components or sort by vertex index.
+    verts = [v for v in selection if ".vtx[" in v and v.endswith("]")]
     if not verts or len(verts) < 2:
         cmds.warning("Please select at least two vertices.")
         return
