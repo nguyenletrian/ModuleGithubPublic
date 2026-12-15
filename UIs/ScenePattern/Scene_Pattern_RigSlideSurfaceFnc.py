@@ -199,8 +199,138 @@ def _mapping_source(name, mapping):
     return "    " + name + " = " + _literal(mapping)
 
 
+def _surface_shape(surface):
+    if cmds.nodeType(surface) == "nurbsSurface":
+        shape = (cmds.ls(surface, long=True) or [])[0]
+    else:
+        shapes = cmds.listRelatives(surface, s=True, ni=True, type="nurbsSurface", fullPath=True) or []
+        if len(shapes) != 1:
+            raise ValueError("Slide Surface: expected one visible NURBS shape: " + surface)
+        shape = shapes[0]
+    if cmds.getAttr(shape + ".intermediateObject"):
+        raise ValueError("Slide Surface: select the visible surface: " + surface)
+    return shape
+
+
+def _uv_range(shape):
+    return tuple(cmds.getAttr(shape + ".minMaxRange" + axis)[0] for axis in ("U", "V"))
+
+
+def _uv_normalized(shape):
+    return all(abs(lo) < 1e-8 and abs(hi - 1.0) < 1e-8 for lo, hi in _uv_range(shape))
+
+
+def _forward_axes(arguments):
+    # Customer rig uses X-forward chains. Resolve the sign before export.
+    result = {}
+    for roots in arguments["dict_setup"].values():
+        for root in roots:
+            joint = root
+            signs = set()
+            while True:
+                children = cmds.listRelatives(joint, children=True, type="joint", fullPath=True) or []
+                if not children:
+                    break
+                if len(children) != 1:
+                    raise ValueError("Slide Surface: expected a linear joint chain: " + root)
+                joint = children[0]
+                x, y, z = cmds.getAttr(joint + ".translate")[0]
+                if abs(x) < 1e-10 or abs(x) <= max(abs(y), abs(z)):
+                    raise ValueError("Slide Surface: customer twist setup requires an X-forward chain: " + root)
+                signs.add(0 if x > 0 else 1)
+            if len(signs) != 1:
+                raise ValueError("Slide Surface: missing or mixed X direction: " + root)
+            result[root] = signs.pop()
+    return result
+
+
+def _surface_signature(shape):
+    # Compare normalized knots and evaluated CVs, not just the UV range.
+    import maya.api.OpenMaya as om
+    sel = om.MSelectionList()
+    sel.add(shape)
+    surface = om.MFnNurbsSurface(sel.getDagPath(0))
+    ranges = _uv_range(shape)
+    knots = []
+    for values, (lo, hi) in zip((surface.knotsInU(), surface.knotsInV()), ranges):
+        knots.append(tuple((v - lo) / (hi - lo) for v in values))
+    cvs = tuple(tuple(p) for p in surface.cvPositions(om.MSpace.kObject))
+    topology = (surface.degreeInU, surface.degreeInV, surface.formInU,
+                surface.formInV, surface.numCVsInU, surface.numCVsInV)
+    skin = set(cmds.ls(cmds.listHistory(shape) or [], type="skinCluster") or [])
+    return topology, knots, cvs, skin
+
+
+def _same_surface(before, after):
+    if before[0] != after[0] or before[3] != after[3]:
+        return False
+    for a, b, tol in ((before[1], after[1], 1e-8), (before[2], after[2], 1e-6)):
+        if len(a) != len(b):
+            return False
+        for x, y in zip(a, b):
+            if len(x) != len(y) or any(abs(v - w) > tol for v, w in zip(x, y)):
+                return False
+    return True
+
+
+def _customer_shape(surface):
+    shape = _surface_shape(surface)
+    if cmds.nodeType(surface) == "transform":
+        shapes = cmds.listRelatives(surface, s=True, type="nurbsSurface", fullPath=True) or []
+        if not shapes or shapes[0] != shape:
+            raise ValueError("Slide Surface: enter the visible shape path in NURBS Surface: " + shape)
+    return shape
+
+
+def PrepareUVAndAxis(data, *unused):
+    # Module-only preparation; never exported.
+    config = _collect()
+    arguments = _slide_surface_arguments(config)
+    axes = _forward_axes(arguments)
+    surfaces = list(dict.fromkeys(arguments["surface_names"].values()))
+    pending = {}
+    for surface in surfaces:
+        shape = _customer_shape(surface)
+        if _uv_normalized(shape):
+            continue
+        if cmds.listConnections(shape, s=False, d=True, type="follicle"):
+            raise ValueError("Slide Surface: prepare UV before building follicles: " + surface)
+        pending[shape] = (surface, _surface_signature(shape))
+    if pending and not cmds.undoInfo(q=True, state=True):
+        raise ValueError("Slide Surface: enable Undo before normalizing surfaces")
+    if pending:
+        changed = False
+        cmds.undoInfo(openChunk=True, chunkName="SlideSurfacePrepareUV")
+        try:
+            for shape, (surface, signature) in pending.items():
+                cmds.rebuildSurface(shape, ch=True, rpo=True, rt=0, dir=2,
+                                    kr=0, kcp=True, kc=True, du=0, dv=0, su=0, sv=0,
+                                    po=0)
+                changed = True
+                new_shape = _customer_shape(surface)
+                if not _uv_normalized(new_shape) or not _same_surface(signature, _surface_signature(new_shape)):
+                    raise ValueError("Slide Surface: rebuild changed geometry, knots or skin history: " + surface)
+        except Exception:
+            cmds.undoInfo(closeChunk=True)
+            if changed:
+                cmds.undo()
+            raise
+        else:
+            cmds.undoInfo(closeChunk=True)
+    Save(data)
+    for root, axis in axes.items():
+        print("Slide Surface: {} Forward Axis = {} ({})".format(root, "-X" if axis else "+X", axis))
+    print("Slide Surface: UV 0-1 ready ({} surface(s) normalized).".format(len(pending)))
+
+
 def buildScript(config):
     arguments = _slide_surface_arguments(config)
+    # Prepare and inspect in the module; the export keeps customer functions.
+    for surface in arguments["surface_names"].values():
+        if not _uv_normalized(_customer_shape(surface)):
+            raise ValueError("Slide Surface: click Normalize UV + Forward Axis before Run / Export: " + surface)
+    axes = _forward_axes(arguments)
+    axis_source = str(next(iter(axes.values()))) if len(set(axes.values())) == 1 else _literal(axes) + "[root]"
     main = inspect.getsource(_gragas_main).rstrip().replace("def _gragas_main():", "def main():", 1)
     main = main.replace('name = "Hair_Driver_Group"', "name = " + _literal(arguments["group_name"]), 1)
     main = main.replace('hierarchyUtils.reparent(hair_group, "RigUtil")', "hierarchyUtils.reparent(hair_group, " + _literal(arguments["contain"]) + ")", 1)
@@ -210,6 +340,8 @@ def buildScript(config):
     start = main.index("    dict_setup = {")
     end = main.index("    for comp, root_joints in dict_setup.items():", start)
     main = main[:start] + setup + "\n" + main[end:]
+    main = main.replace('cmds.setAttr(f"{ik_handle}.dForwardAxis", 0)',
+                        'cmds.setAttr(f"{ik_handle}.dForwardAxis", ' + axis_source + ')', 1)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in (createCpos, attachToSurface, followParent))
     script = "import maya.cmds as cmds\nimport extensions.utils.hierarchy as hierarchyUtils\nimport extensions.utils.rigs as rigUtils\n\n" + source + "\n\n" + main + '\n\nif __name__ == "__main__":\n    main()\n'
     compile(script, "Python_Scene_Pattern_RigSlideSurfaceFnc.py", "exec")
@@ -263,6 +395,7 @@ def Form(data, *unused):
         col, "Driver Group", saved.get("driverGroup", "Hair_Driver_Group"))
     cmds.text(parent=col, label="Requires existing: NURBS Surface, root joint chains,", align="left")
     cmds.text(parent=col, label="*_curve and Slide Surface *_FK / *_FK_Pos / *_FK_Target nodes.", align="left")
+    cmds.button(parent=col, label="Normalize UV + Forward Axis", command=partial(PrepareUVAndAxis, data))
     listUI = cmds.columnLayout(parent=STATE["list"], adjustableColumn=True)
     cmds.button(parent=buttons, label="Add", command=lambda *_: Add(listUI))
     cmds.button(parent=buttons, label="Import JSON", command=partial(ImportJson, data, listUI))
