@@ -532,9 +532,10 @@ def VertsToCurve(*args):
         avgNormal = om.MVector(0, 1, 0)
     else:
         avgNormal.normalize()
-    degree = 3 if len(positions) >= 4 else 1
-    curve = cmds.curve(d=degree,p=positions)
-    cmds.rebuildCurve(curve,ch=False,rpo=True,rt=0,end=True,kr=False,kcp=False,kep=False,kt=False,s=0,d=degree,tol=0.01)
+    # Interpolate the ordered vertices as edit points instead of using them as CVs.
+    # Keep the fitted curve; rebuilding it can change its shape and endpoints.
+    degree = min(3, len(positions) - 1)
+    curve = cmds.curve(d=degree, ep=positions, ws=True)
     cvs = cmds.ls(curve + ".cv[*]", fl=True)
     cvWorldPos = [cmds.pointPosition(cv, w=True) for cv in cvs]
     zAxis = avgNormal
