@@ -282,6 +282,34 @@ def _customer_shape(surface):
     return shape
 
 
+def _follicle_signature(shape):
+    # Existing follicles use normalized UVs. Preserve their current attachment.
+    nodes = cmds.listConnections(shape, s=False, d=True, type="follicle") or []
+    result = {}
+    for node in nodes:
+        fol = cmds.ls(node, long=True)[0]
+        parent = cmds.listRelatives(fol, parent=True, fullPath=True)[0]
+        result[fol] = (
+            cmds.getAttr(fol + ".parameterU"),
+            cmds.getAttr(fol + ".parameterV"),
+            tuple(cmds.xform(parent, q=True, ws=True, m=True)),
+            tuple(cmds.listConnections(fol + ".inputSurface", s=True, d=False, plugs=True) or []),
+            tuple(cmds.listConnections(fol + ".inputWorldMatrix", s=True, d=False, plugs=True) or []))
+    return result
+
+
+def _same_follicles(before, after):
+    if before.keys() != after.keys():
+        return False
+    for node, a in before.items():
+        b = after[node]
+        if a[:2] != b[:2] or a[3:] != b[3:]:
+            return False
+        if any(abs(x - y) > 1e-6 for x, y in zip(a[2], b[2])):
+            return False
+    return True
+
+
 def NormalizeUV(data, *unused):
     # Module-only preparation; never exported.
     config = _collect()
@@ -292,16 +320,14 @@ def NormalizeUV(data, *unused):
         shape = _customer_shape(surface)
         if _uv_normalized(shape):
             continue
-        if cmds.listConnections(shape, s=False, d=True, type="follicle"):
-            raise ValueError("Slide Surface: prepare UV before building follicles: " + surface)
-        pending[shape] = (surface, _surface_signature(shape))
+        pending[shape] = (surface, _surface_signature(shape), _follicle_signature(shape))
     if pending and not cmds.undoInfo(q=True, state=True):
         raise ValueError("Slide Surface: enable Undo before normalizing surfaces")
     if pending:
         changed = False
         cmds.undoInfo(openChunk=True, chunkName="SlideSurfacePrepareUV")
         try:
-            for shape, (surface, signature) in pending.items():
+            for shape, (surface, signature, follicles) in pending.items():
                 cmds.rebuildSurface(shape, ch=True, rpo=True, rt=0, dir=2,
                                     kr=0, kcp=True, kc=True, du=0, dv=0, su=0, sv=0,
                                     po=0)
@@ -309,6 +335,8 @@ def NormalizeUV(data, *unused):
                 new_shape = _customer_shape(surface)
                 if not _uv_normalized(new_shape) or not _same_surface(signature, _surface_signature(new_shape)):
                     raise ValueError("Slide Surface: rebuild changed geometry, knots or skin history: " + surface)
+                if not _same_follicles(follicles, _follicle_signature(new_shape)):
+                    raise ValueError("Slide Surface: rebuild changed existing follicle attachment: " + surface)
         except Exception:
             cmds.undoInfo(closeChunk=True)
             if changed:
