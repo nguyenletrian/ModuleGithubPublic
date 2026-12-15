@@ -503,6 +503,55 @@ def EdgesToCurve(*args):
         cmds.xform(cv, ws=True, t=pos)
     return curve
 
+def _verts_curve_cubic_data(positions):
+    """Centripetal Hermite interpolation with three-point endpoint tangents."""
+    points = [tuple(positions[0])]
+    for position in positions[1:]:
+        position = tuple(position)
+        if sum((a - b) ** 2 for a, b in zip(position, points[-1])) > 1e-20:
+            points.append(position)
+    if len(points) < 2:
+        return 0, [], []
+    if len(points) == 2:
+        return 1, points, [0.0, 1.0]
+
+    # Centripetal parameter intervals reduce overshoot at uneven vertex spacing.
+    intervals = [
+        sum((a - b) ** 2 for a, b in zip(p, q)) ** 0.25
+        for p, q in zip(points, points[1:])
+    ]
+    slopes = [
+        tuple((b - a) / h for a, b in zip(p, q))
+        for p, q, h in zip(points, points[1:], intervals)
+    ]
+    # One-sided quadratic derivatives give the first and last spans curvature.
+    h0, h1 = intervals[:2]
+    tangents = [tuple(a + h0 / (h0 + h1) * (a - b)
+                      for a, b in zip(slopes[0], slopes[1]))]
+    for i in range(1, len(points) - 1):
+        left, right = intervals[i - 1:i + 1]
+        tangents.append(tuple((right * a + left * b) / (left + right)
+                              for a, b in zip(slopes[i - 1], slopes[i])))
+    h0, h1 = intervals[-2:]
+    tangents.append(tuple(b + h1 / (h0 + h1) * (b - a)
+                          for a, b in zip(slopes[-2], slopes[-1])))
+
+    # Each Hermite span is an exact cubic Bezier span of one NURBS curve.
+    cvs = [points[0]]
+    knots = [0.0] * 3
+    parameter = 0.0
+    for i, h in enumerate(intervals):
+        p, q = points[i:i + 2]
+        cvs.extend([
+            tuple(a + h * t / 3.0 for a, t in zip(p, tangents[i])),
+            tuple(b - h * t / 3.0 for b, t in zip(q, tangents[i + 1])),
+            q,
+        ])
+        parameter += h
+        knots.extend([parameter] * 3)
+    return 3, cvs, knots
+
+
 def VertsToCurve(*args):
     # Maya can only recover click order if tracking was enabled before selection.
     if not cmds.selectPref(q=True, trackSelectionOrder=True):
@@ -532,10 +581,11 @@ def VertsToCurve(*args):
         avgNormal = om.MVector(0, 1, 0)
     else:
         avgNormal.normalize()
-    # Interpolate the ordered vertices as edit points instead of using them as CVs.
-    # Keep the fitted curve; rebuilding it can change its shape and endpoints.
-    degree = min(3, len(positions) - 1)
-    curve = cmds.curve(d=degree, ep=positions, ws=True)
+    degree, points, knots = _verts_curve_cubic_data(positions)
+    if not degree:
+        cmds.warning("Select vertices at two or more different positions.")
+        return
+    curve = cmds.curve(d=degree, p=points, k=knots, ws=True)
     cvs = cmds.ls(curve + ".cv[*]", fl=True)
     cvWorldPos = [cmds.pointPosition(cv, w=True) for cv in cvs]
     zAxis = avgNormal
