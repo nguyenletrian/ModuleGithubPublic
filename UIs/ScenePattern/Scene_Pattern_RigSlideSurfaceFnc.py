@@ -282,11 +282,10 @@ def _customer_shape(surface):
     return shape
 
 
-def PrepareUVAndAxis(data, *unused):
+def NormalizeUV(data, *unused):
     # Module-only preparation; never exported.
     config = _collect()
     arguments = _slide_surface_arguments(config)
-    axes = _forward_axes(arguments)
     surfaces = list(dict.fromkeys(arguments["surface_names"].values()))
     pending = {}
     for surface in surfaces:
@@ -318,8 +317,6 @@ def PrepareUVAndAxis(data, *unused):
         else:
             cmds.undoInfo(closeChunk=True)
     Save(data)
-    for root, axis in axes.items():
-        print("Slide Surface: {} Forward Axis = {} ({})".format(root, "-X" if axis else "+X", axis))
     print("Slide Surface: UV 0-1 ready ({} surface(s) normalized).".format(len(pending)))
 
 
@@ -328,7 +325,7 @@ def buildScript(config):
     # Prepare and inspect in the module; the export keeps customer functions.
     for surface in arguments["surface_names"].values():
         if not _uv_normalized(_customer_shape(surface)):
-            raise ValueError("Slide Surface: click Normalize UV + Forward Axis before Run / Export: " + surface)
+            raise ValueError("Slide Surface: click Normalize UV before Run / Export: " + surface)
     axes = _forward_axes(arguments)
     axis_source = str(next(iter(axes.values()))) if len(set(axes.values())) == 1 else _literal(axes) + "[root]"
     main = inspect.getsource(_gragas_main).rstrip().replace("def _gragas_main():", "def main():", 1)
@@ -395,7 +392,7 @@ def Form(data, *unused):
         col, "Driver Group", saved.get("driverGroup", "Hair_Driver_Group"))
     cmds.text(parent=col, label="Requires existing: NURBS Surface, root joint chains,", align="left")
     cmds.text(parent=col, label="*_curve and Slide Surface *_FK / *_FK_Pos / *_FK_Target nodes.", align="left")
-    cmds.button(parent=col, label="Normalize UV + Forward Axis", command=partial(PrepareUVAndAxis, data))
+    cmds.button(parent=col, label="Normalize UV", command=partial(NormalizeUV, data))
     listUI = cmds.columnLayout(parent=STATE["list"], adjustableColumn=True)
     cmds.button(parent=buttons, label="Add", command=lambda *_: Add(listUI))
     cmds.button(parent=buttons, label="Import JSON", command=partial(ImportJson, data, listUI))
