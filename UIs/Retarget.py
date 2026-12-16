@@ -1045,13 +1045,28 @@ def _pick_transform(field):
     field.setText(rt.leaf(selected[0]))
 
 
+def _selected_pick_transform():
+    """Resolve selected DAG shapes to their owning transform."""
+    selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
+    nodes = []
+    for node in selected:
+        if cmds.nodeType(node) not in ("transform", "joint"):
+            if not cmds.objectType(node, isAType="shape"):
+                raise ValueError("Select one Maya transform, joint or curve control.")
+            parents = cmds.listRelatives(node, parent=True, fullPath=True) or []
+            if len(parents) != 1 or cmds.nodeType(parents[0]) not in ("transform", "joint"):
+                raise ValueError("Selected shape has no unique transform parent.")
+            node = parents[0]
+        if node not in nodes:
+            nodes.append(node)
+    if len(nodes) != 1:
+        raise ValueError("Select exactly one Maya transform, joint or curve control.")
+    return nodes[0]
+
+
 def _pick_pair_object(field, role):
     """Pick one pair object and infer its Rig/Anim/REF namespace when possible."""
-    selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
-    if len(selected) != 1 or cmds.nodeType(selected[0]) not in (
-            "transform", "joint"):
-        raise ValueError("Select exactly one Maya transform or joint.")
-    node = selected[0].split("|")[-1]
+    node = _selected_pick_transform().split("|")[-1]
     namespace = node.rsplit(":", 1)[0] if ":" in node else ""
     general = _effective_general(_general_from_form(), _STATE.get("context", {}).get("animation_path"))
     for name, key in (("Rig", "new_namespace"),
@@ -1125,12 +1140,7 @@ def _constraint_duplicate_groups(cards, general, mirror_name):
 def _pick_channel_attribute(attribute_field, object_field, value_field=None,
                             role=None, group_id=None):
     """Pick an attribute; optionally capture its evaluated value for Set Value."""
-    selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
-    if len(selected) != 1:
-        raise ValueError("Select one object and one Channel Box attribute.")
-    node = selected[0]
-    if cmds.nodeType(node) not in ("transform", "joint"):
-        raise ValueError("Set Value needs a transform or joint.")
+    node = _selected_pick_transform()
     attributes = cmds.channelBox(
         "mainChannelBox", query=True, selectedMainAttributes=True) or []
     if len(attributes) != 1:
@@ -1169,8 +1179,8 @@ def _pick_channel_attribute(attribute_field, object_field, value_field=None,
 
 def _pick_copy_source_attribute(attribute, source, role):
     namespace = _constraint_role_namespace(role.currentText(), _general_from_form())
-    selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
-    if len(selected) != 1 or selected[0].split("|")[-1].rpartition(":")[0].lstrip(":") != namespace:
+    node = _selected_pick_transform()
+    if node.split("|")[-1].rpartition(":")[0].lstrip(":") != namespace:
         raise ValueError("Select Object From in its chosen namespace.")
     _pick_channel_attribute(attribute, source)
 
