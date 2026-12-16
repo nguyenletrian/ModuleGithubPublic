@@ -2980,6 +2980,7 @@ class RetargetCard(QtWidgets.QFrame):
 
     def _add_rotate_pair_row(self, data=None):
         vector = self.kind == "MatchRotatePair"
+        pair_mirror = self.kind in ("MatchRotatePair", "MatchTransform")
         mapped_transform = self.kind in ("MatchRotate", "MatchChain")
         constraint = self.kind in ("Constraint", "Connect")
         data = _module(self.kind).PairData(
@@ -2998,7 +2999,7 @@ class RetargetCard(QtWidgets.QFrame):
         content.setContentsMargins(0, 0, 0, 0)
         content.setSpacing(3)
         outer.addLayout(content, 1)
-        if vector:
+        if pair_mirror:
             header = QtWidgets.QHBoxLayout()
             title = QtWidgets.QLabel()
             row["title"] = title
@@ -3013,7 +3014,7 @@ class RetargetCard(QtWidgets.QFrame):
         delete = QtWidgets.QPushButton("X")
         delete.setFixedWidth(24)
         delete.setToolTip("Delete this pair")
-        if vector:
+        if pair_mirror:
             header.addWidget(delete)
             content.addLayout(header)
 
@@ -3111,7 +3112,7 @@ class RetargetCard(QtWidgets.QFrame):
                     if self.kind == "Connect" and channel == "scale":
                         check.hide()
                     row[channel] = check
-            if not vector:
+            if not pair_mirror:
                 columns.addWidget(delete)
             content.addLayout(columns)
         delete.clicked.connect(
@@ -3462,7 +3463,7 @@ class RetargetCard(QtWidgets.QFrame):
                                 else row[key].text().strip())
                           for key in ("from_role", "from", "to_role", "to")},
                          **{key: row[key].isChecked()
-                            for key in ("position", "rotate", "scale") if key in row})
+                            for key in ("position", "rotate", "scale", "mirror") if key in row})
                     for row in widget]
             elif kind == "rotate_pairs":
                 value = [
