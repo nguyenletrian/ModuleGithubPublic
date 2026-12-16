@@ -995,12 +995,21 @@ def _run_card(identifier):
         _general_context(general, context)
         if owner is not None:
             context["animation_group_id"] = owner["id"]
+        if item["kind"] == "Save" and not context.get("output_folder"):
+            _status("Skip Save Retarget: no Output Folder.")
+            return None
         if item["kind"] == "Group":
             if not item.get("enabled"):
                 _status("Skip muted group: " + item["name"])
                 return []
             children = [child for child in _sorted_steps()
                         if child.get("group_id") == identifier and child.get("enabled")]
+            if not context.get("output_folder"):
+                if any(child["kind"] == "Save" for child in children):
+                    _status("Skip Save Retarget: no Output Folder.")
+                children = [child for child in children if child["kind"] != "Save"]
+                if not children:
+                    return []
             if item["data"].get("old_animations_path"):
                 clips = _group_clips(item)
                 if not clips:
@@ -4481,6 +4490,7 @@ def _run_retarget(*args):
 
         stages = []
         save_enabled = False
+        output_enabled = bool(context.get("output_folder"))
         # Report the saved plan, including muted cards, so a skipped animation
         # group cannot be mistaken for a failed FBX import.
         _status("Execution plan (saved profile):")
@@ -4490,6 +4500,7 @@ def _run_retarget(*args):
             location = ("Group " + owner["name"] if owner else "Root")
             state = ("MUTED" if not record.get("enabled") else
                      "SKIP (parent muted)" if owner and not owner.get("enabled")
+                     else "SKIP (no Output Folder)" if record["kind"] == "Save" and not output_enabled
                      else "ENABLED")
             _status("PLAN {} | {} | {} [{}]".format(
                 state, location, record["name"], record["id"][:8]))
@@ -4497,6 +4508,8 @@ def _run_retarget(*args):
             if item.get("group_id") or not item.get("enabled") or item["kind"] == "Note":
                 continue
             if item["kind"] != "Group":
+                if item["kind"] == "Save" and not output_enabled:
+                    continue
                 stages.append((item, None, None))
                 save_enabled |= item["kind"] == "Save"
                 continue
@@ -4513,6 +4526,12 @@ def _run_retarget(*args):
                             old_animations_excluded=live_data.get("old_animations_excluded", [])))
             children = [child for child in records if child.get("group_id") == item["id"]
                         and child.get("enabled")]
+            if not output_enabled:
+                original_children = children
+                children = [child for child in children if child["kind"] != "Save"]
+                if original_children and not children:
+                    _status("Skip Group {}: no executable modules without Output Folder.".format(item["name"]))
+                    continue
             clips = _group_clips(item)
             _status("PLAN Group {} | source={} | clips={} | enabled modules={}".format(
                 item["name"], item["data"].get("old_animations_path") or "(empty)",
@@ -4534,8 +4553,6 @@ def _run_retarget(*args):
         if not stages:
             _status("No enabled Retarget stages or checked animations.")
             return []
-        if save_enabled and not general.get("output_folder"):
-            raise ValueError("Set Output Folder when Save Retarget is enabled.")
         # Validate explicit animation imports before touching the Maya scene.
         for item, children, clips in stages:
             for step in children if children is not None else [item]:
