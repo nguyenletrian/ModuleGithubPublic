@@ -1,4 +1,6 @@
 """Match selected transforms to a source world matrix in explicit Pair order."""
+import re
+
 import maya.cmds as cmds
 import NLTA_RetargetV2 as rt
 
@@ -9,7 +11,8 @@ def PairData(pair):
     return {"from_role": pair.get("from_role") or "REF",
             "from": str(pair.get("from") or ""),
             "to_role": pair.get("to_role") or "Rig",
-            "to": str(pair.get("to") or "")}
+            "to": str(pair.get("to") or ""),
+            "mirror": bool(pair.get("mirror", True))}
 
 
 def DefaultSetting():
@@ -38,18 +41,69 @@ def _namespace(role, context):
     return str(ns).strip(":")
 
 
+def _mirror_name(name):
+    """Swap explicit side tokens without changing unrelated letters."""
+    swaps = {"L": "R", "R": "L", "l": "r", "r": "l",
+             "Left": "Right", "Right": "Left",
+             "left": "right", "right": "left",
+             "LEFT": "RIGHT", "RIGHT": "LEFT"}
+    patterns = (
+        r"(?<=FBXASC032)[LR](?=FBXASC032)",
+        r"(?<![A-Za-z0-9])(?:Left|Right|left|right|LEFT|RIGHT|L|R|l|r)(?![A-Za-z0-9])",
+        r"^(?:Left|Right)(?=[A-Z0-9])",
+        r"(?:Left|Right)$",
+    )
+    for pattern in patterns:
+        mirrored, count = re.subn(pattern, lambda match: swaps[match.group()], name)
+        if count:
+            return mirrored
+    return name
+
+
+def _mirror_pair(pair, source, target, context):
+    source_name, target_name = rt.leaf(source), rt.leaf(target)
+    opposite_source = _mirror_name(source_name)
+    opposite_target = _mirror_name(target_name)
+    # Only expand an actual side-to-side pair; never write a center target twice.
+    if opposite_source == source_name or opposite_target == target_name:
+        return None
+    try:
+        return (rt.resolve(_namespace(pair["from_role"], context), opposite_source),
+                rt.resolve(_namespace(pair["to_role"], context), opposite_target))
+    except ValueError as exc:
+        print("[Match Transform] Skip Mirror: {} -> {} ({})".format(
+            opposite_source, opposite_target, exc))
+        return None
+
+
 def Run(settings, context):
     pairs = settings.get("pairs") or []
     if not pairs:
         raise ValueError("Match Transform: add at least one From / To pair.")
-    resolved = []
+    originals = []
     for raw in pairs:
         pair = PairData(raw)
         source = rt.resolve(_namespace(pair["from_role"], context), pair["from"])
         target = rt.resolve(_namespace(pair["to_role"], context), pair["to"])
         if source == target:
             continue
+        originals.append((pair, source, target))
+
+    # Explicit pairs take priority over automatic mirrors.
+    explicit_targets = {target for _, _, target in originals}
+    mirrored_targets = set()
+    resolved = []
+    for pair, source, target in originals:
         resolved.append((source, target))
+        if pair["mirror"]:
+            opposite = _mirror_pair(pair, source, target, context)
+            if opposite:
+                mirrored_source, mirrored_target = opposite
+                if (mirrored_source != mirrored_target and
+                        mirrored_target not in explicit_targets and
+                        mirrored_target not in mirrored_targets):
+                    resolved.append(opposite)
+                    mirrored_targets.add(mirrored_target)
 
     # Read the current world matrix immediately before each write. Respect
     # the UI order, including dependencies across separate DAG branches.
