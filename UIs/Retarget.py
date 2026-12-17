@@ -37,7 +37,7 @@ except ImportError:
 
 UIs = {}
 _STATE = {"steps": [], "path": "", "context": {}, "general": {},
-          "expanded": {}, "selected_id": None}
+          "expanded": {}, "selected_id": None, "folder_profile": ""}
 STEP_FILES = (
     ("RenameFBX", "Retarget_RenameFBX.py"),
     ("Scale", "Retarget_Scale.py"),
@@ -596,6 +596,25 @@ def _default_path():
                         "RetargetData", "Retarget.json")
 
 
+def _folder_profile_path(folder):
+    """Resolve a selected RetargetData directory or its immediate parent."""
+    folder = os.path.abspath(os.path.expanduser(os.fspath(folder)))
+    if not os.path.isdir(folder):
+        raise NotADirectoryError("Retarget folder not found: " + folder)
+    direct = os.path.join(folder, "Retarget.json")
+    nested = os.path.join(folder, "RetargetData", "Retarget.json")
+    for path in (direct, nested):
+        if os.path.isfile(path):
+            return path
+    raise FileNotFoundError(
+        "Retarget.json not found in the selected folder or its RetargetData subfolder: " + folder)
+
+
+def _active_profile_path():
+    """An explicitly loaded folder is the saved execution source until Save or Load."""
+    return _STATE.get("folder_profile") or _default_path()
+
+
 def _module_data_path(folder, kind):
     """Legacy per-type JSON location (for older RetargetData migrations)."""
     return os.path.join(folder, LEGACY_STEP_MAP[kind][:-3] + ".json")
@@ -624,16 +643,16 @@ def _write_json(path, payload):
             os.remove(temp)
 
 
-def _read_manifest():
+def _read_manifest(path=None):
     """Read only V7 execution metadata and general settings."""
-    path = _default_path()
+    path = _active_profile_path() if path is None else path
     if not path or not os.path.isfile(path):
         return None
     with open(path, "r", encoding="utf-8") as stream:
         profile = json.load(stream)
     if profile.get("version") != 7:
         # Older formats must be migrated through their module JSON layout.
-        return _read_profile()
+        return _read_profile(path)
     _STATE["general"] = _normalize_general(profile.get("general"))
     items = profile.get("steps")
     if not isinstance(items, list):
@@ -680,11 +699,12 @@ def _read_manifest():
     return result
 
 
-def _read_instance(item):
-    """Resolve one saved module without reading any other instance JSON."""
+def _read_instance(item, path=None):
+    """Resolve one saved module beside its manifest, never in another project."""
     if "data" in item:  # Compatibility for V2–V5 loaded profiles.
         return item
-    folder = os.path.dirname(_default_path())
+    path = _active_profile_path() if path is None else path
+    folder = os.path.dirname(path)
     path = _instance_data_path(folder, item["kind"], item["id"])
     if not os.path.isfile(path):
         raise FileNotFoundError("Missing Retarget module JSON: " + path)
@@ -813,13 +833,14 @@ def _write_profile(snapshot=None, verify=None):
 
     if snapshot is None:
         _STATE["path"] = path
+        _STATE["folder_profile"] = ""
         _STATE["dirty"] = False
     return path
 
 
-def _read_profile():
-    """Load every instance JSON when building/reloading the visible editor."""
-    path = _default_path()
+def _read_profile(path=None):
+    """Load every instance JSON using the specified manifest directory."""
+    path = _default_path() if path is None else path
     if not path or not os.path.isfile(path):
         return None
     with open(path, "r", encoding="utf-8") as stream:
@@ -835,11 +856,11 @@ def _read_profile():
                           for key, value in expanded.items()}
 
     if version == 7:
-        manifest = _read_manifest()
-        return _validate_entries([_read_instance(item)
+        manifest = _read_manifest(path)
+        return _validate_entries([_read_instance(item, path)
                                   for item in manifest])
     if version == 6:
-        records = [_read_instance(item) for item in profile.get("steps", [])]
+        records = [_read_instance(item, path) for item in profile.get("steps", [])]
         return _validate_entries(_take_general(records))
 
     # Read the previous V4/V5 shared-per-type JSON format.
@@ -3978,7 +3999,7 @@ def _delete_step(identifier):
                     child["group_id"] = ""
         _STATE["steps"].remove(step)
         _STATE.get("expanded", {}).pop(identifier, None)
-        if _default_path():
+        if _default_path() and not _STATE.get("folder_profile"):
             # Deleting is an explicit persistent action. Update the manifest
             # and module JSON now; the last instance removes its JSON file.
             _write_profile()
@@ -3986,6 +4007,8 @@ def _delete_step(identifier):
         else:
             _STATE["dirty"] = True
             message = "Removed module from form: " + step["name"]
+            if _STATE.get("folder_profile"):
+                message += ". Click Save to keep changes beside the current scene."
         _rebuild_cards()
         _status(message)
     return _safe(work)
@@ -4050,37 +4073,63 @@ def _reload_current_scene(*args):
     return _run_exclusive(lambda: _quiet_file_run(work))
 
 
+def _load_profile_into_editor(path, from_folder=False):
+    """Rebuild the current form only after every selected profile file is read."""
+    previous = {
+        key: copy.deepcopy(_STATE.get(key))
+        for key in ("steps", "general", "expanded", "path", "folder_profile",
+                    "context", "selected_id", "dirty")
+    }
+    rebuilding = False
+    try:
+        loaded = _read_profile(path)
+        if loaded is None:
+            if from_folder:
+                raise FileNotFoundError("Retarget.json not found: " + path)
+            _status("No RetargetData found beside the current Maya scene.")
+            return None
+        loaded = _migrate_animation_source(loaded)
+        _STATE.update({"steps": loaded, "path": path,
+                       "folder_profile": path if from_folder else "",
+                       "context": {}, "selected_id": None, "dirty": False,
+                       "expanded": {step["id"]: step["kind"] == "Group"
+                                    for step in loaded}})
+        rebuilding = True
+        _set_general_form()
+        _rebuild_cards()
+    except Exception:
+        # Reading can temporarily set general/expanded. Do not rebuild or
+        # discard live unsaved widgets when the file read itself failed.
+        _STATE.update(previous)
+        if rebuilding:
+            _set_general_form()
+            _rebuild_cards()
+        raise
+    if from_folder:
+        _status("Loaded RetargetData from folder: " + path +
+                " | Run uses this folder; Save writes beside the current scene.")
+    else:
+        _status("Loaded RetargetData: " + path)
+    return path
+
+
 def _load_all(*args):
-    """Load a complete profile; don't replace the form on a broken JSON."""
+    """Load RetargetData next to the current Maya scene."""
+    return _safe(lambda: _load_profile_into_editor(_default_path()))
+
+
+def _load_from_folder(*args):
+    """Choose a Retarget project without opening or modifying Maya's scene."""
     def work():
-        previous = {
-            key: copy.deepcopy(_STATE.get(key))
-            for key in ("steps", "general", "expanded",
-                        "path", "context", "selected_id", "dirty")
-        }
-        try:
-            loaded = _read_profile()
-            if loaded is not None:
-                loaded = _migrate_animation_source(loaded)
-            if loaded is None:
-                _status("No RetargetData found beside the current Maya scene.")
-                return
-            _STATE.update({"steps": loaded, "path": _default_path(),
-                           "context": {}, "selected_id": None,
-                           "dirty": False,
-                           "expanded": {step["id"]: step["kind"] == "Group"
-                                        for step in loaded}})
-            _set_general_form()
-            _rebuild_cards()
-        except Exception:
-            # _read_profile can set general/expanded while still reading
-            # instance files. Restore the previously visible editor if
-            # even one module JSON is missing or invalid.
-            _STATE.update(previous)
-            _set_general_form()
-            _rebuild_cards()
-            raise
-        _status("Loaded RetargetData: " + _STATE["path"])
+        current = _active_profile_path()
+        initial = os.path.dirname(current) if current else ""
+        if not os.path.isdir(initial):
+            initial = os.path.dirname(initial)
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            UIs.get("widget"), "Load Retarget From Folder", initial)
+        if not folder:
+            return None
+        return _load_profile_into_editor(_folder_profile_path(folder), from_folder=True)
     return _safe(work)
 
 
@@ -4172,6 +4221,7 @@ def _save_all(*args):
             "general": snapshot["general"],
             "expanded": snapshot["expanded"],
             "path": path,
+            "folder_profile": "",
             "dirty": False,
         })
         # Editing Name/Order/Enabled must update the card header immediately,
@@ -4206,10 +4256,10 @@ def _validate_sequence(batch, records=None, clip=None):
 
 def _saved_execution_steps(batch):
     """Sort using Retarget.json alone; defer instance JSON until needed."""
-    manifest = _read_manifest()
+    manifest = _read_manifest(_active_profile_path())
     if manifest is None:
         raise ValueError(
-            "No saved RetargetData for this scene. Click Save on the "
+            "No saved RetargetData at the active path. Click Save on the "
             "Retarget form before running.")
     steps = _execution_records(manifest)
     _status("Retarget.json candidate run order: " + " -> ".join(
@@ -4513,11 +4563,12 @@ def _run_animation_group(group, children, general, context, clips, keep_last=Fal
 def _run_retarget(*args):
     """Execute root stages once, and each animation group as its own loop."""
     def work():
-        manifest = _read_manifest()
+        profile_path = _active_profile_path()
+        manifest = _read_manifest(profile_path)
         if manifest is None:
-            raise ValueError("Click Save on the Retarget form before Run Retarget.")
+            raise ValueError("No saved RetargetData at the active path. Load a folder or click Save before Run Retarget.")
         records = _migrate_animation_source(_validate_entries([
-            _read_instance(item) for item in manifest]))
+            _read_instance(item, profile_path) for item in manifest]))
         general = _root_general(_STATE["general"])
         context = _general_context(general, {"batch": True, "pre_bake": True})
         rt.ensure_file(general["new_path"])
@@ -4530,7 +4581,7 @@ def _run_retarget(*args):
         output_enabled = bool(context.get("output_folder"))
         # Report the saved plan, including muted cards, so a skipped animation
         # group cannot be mistaken for a failed FBX import.
-        _status("Execution plan (saved profile):")
+        _status("Execution plan (saved profile): " + profile_path)
         for record in records:
             owner = next((group for group in records
                           if group["id"] == record.get("group_id")), None)
@@ -4662,7 +4713,7 @@ def BakeAnimation(*args):
 def CreateUI(data):
     """Embed a responsive PySide module-card editor into the existing NLTA Form."""
     UIs.clear()
-    _STATE.update({"steps": [], "path": _default_path(), "context": {},
+    _STATE.update({"steps": [], "path": _default_path(), "folder_profile": "", "context": {},
                    "general": _general_defaults(),
                    "expanded": {}, "selected_id": None, "dirty": False})
     loaded = _read_profile()
@@ -4742,10 +4793,16 @@ def CreateUI(data):
     action_row.setSpacing(6)
     for label, function in (("Save", _save_all),
                             ("Load", _load_all),
+                            ("Load From Folder", _load_from_folder),
                             ("Reload Current Scene", _reload_current_scene),
                             ("Run Retarget", _run_retarget)):
         button = QtWidgets.QPushButton(label)
-        if label == "Reload Current Scene":
+        if label == "Load From Folder":
+            button.setObjectName("RetargetLoadFromFolder")
+            button.setToolTip(
+                "Load an existing Retarget.json and all its module data from a folder. "
+                "Run uses the loaded folder; Save stores the setup beside the current scene.")
+        elif label == "Reload Current Scene":
             button.setObjectName("RetargetReloadCurrentScene")
             button.setToolTip(
                 "Force reopen the currently named Maya scene from disk; "
