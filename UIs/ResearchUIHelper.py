@@ -232,6 +232,18 @@ def scope_widgets(root):
                      if w.window() == root.window()]
 
 
+def widget_visible(widget, dock_root=None):
+    """Check whether a widget is locally visible, ignoring only dock visibility.
+
+    A button explicitly hidden inside the dock remains ineligible. An inactive
+    dock tab alone must not prevent a programmatic click on its enabled button.
+    """
+    if dock_root is None:
+        return widget.isVisible()
+    return (widget == dock_root or
+            (dock_root.isAncestorOf(widget) and widget.isVisibleTo(dock_root)))
+
+
 def find_candidates(window_title, target_type, target_show="", previous_type="", previous_show="",
                     target_name="", optional=False, anchor_side="previous",
                     target_class="", parent_class="", visible_only=False, enabled_only=False):
@@ -244,6 +256,7 @@ def find_candidates(window_title, target_type, target_show="", previous_type="",
     if root is None:
         return []
     widgets = scope_widgets(root)
+    dock_root = root if window_title.startswith(WORKSPACE_PREFIX) else None
     candidates = []
     for widget in widgets:
         try:
@@ -259,7 +272,7 @@ def find_candidates(window_title, target_type, target_show="", previous_type="",
                 parent = widget.parentWidget()
                 if parent is None or parent.metaObject().className() != parent_class:
                     continue
-            if visible_only and not widget.isVisible():
+            if visible_only and not widget_visible(widget, dock_root):
                 continue
             if enabled_only and not widget.isEnabled():
                 continue
@@ -360,7 +373,7 @@ def select_combo(widget, value):
     return widget.currentText()
 
 
-def browse_file(widget, value, timeout_ms=5000):
+def browse_file(widget, value, timeout_ms=5000, dock_root=None):
     """Click Browse and accept one existing file through a newly opened Qt dialog.
 
     Uses the main Qt thread and a timer, which also runs inside modal exec().
@@ -368,8 +381,8 @@ def browse_file(widget, value, timeout_ms=5000):
     """
     if not isinstance(widget, QtWidgets.QAbstractButton):
         raise TypeError("Browse File requires an AbstractButton")
-    if not widget.isVisible() or not widget.isEnabled():
-        raise RuntimeError("Browse File button is hidden or disabled")
+    if not widget_visible(widget, dock_root) or not widget.isEnabled():
+        raise RuntimeError("Browse File button is hidden within its scope or disabled")
     if not isinstance(value, (str, os.PathLike)) or not str(value).strip():
         raise ValueError("Browse File requires an existing file path")
     path = os.path.abspath(os.path.expanduser(os.path.expandvars(os.fspath(value))))
@@ -499,7 +512,8 @@ def browse_file(widget, value, timeout_ms=5000):
         app.setAttribute(native_flag, old_native)
 
 
-def click_with_confirmation(widget, confirm_window, confirm_button, confirm_timeout_ms=1500):
+def click_with_confirmation(widget, confirm_window, confirm_button, confirm_timeout_ms=1500,
+                            dock_root=None):
     """Click once, accepting at most one newly opened, explicitly named dialog.
 
     A QTimer runs inside nested Qt modal event loops. If no matching dialog
@@ -511,8 +525,8 @@ def click_with_confirmation(widget, confirm_window, confirm_button, confirm_time
         raise RuntimeError("Confirm Dialog must run in the Qt main thread")
     if not isinstance(widget, QtWidgets.QAbstractButton):
         raise TypeError("Confirm Dialog requires an AbstractButton")
-    if not widget.isVisible() or not widget.isEnabled():
-        raise RuntimeError("Click button is hidden or disabled")
+    if not widget_visible(widget, dock_root) or not widget.isEnabled():
+        raise RuntimeError("Click button is hidden within its scope or disabled")
     if not confirm_window or not confirm_button:
         raise ValueError("Specify both Confirm Window and Confirm Button")
     timeout = int(confirm_timeout_ms)
@@ -655,8 +669,14 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
                     match_index=match_index, match_count=match_count, enabled_only=enabled_only)
     if widget is None:
         return None
+    # Resolve without restore/raise. The dock can stay behind another tab.
+    dock_root = None
+    if (action in ("click", "browse file") and
+            window_title.startswith(WORKSPACE_PREFIX)):
+        dock_root = window_scope(window_title)
     if confirm_window:
-        return click_with_confirmation(widget, confirm_window, confirm_button, confirm_timeout_ms)
+        return click_with_confirmation(widget, confirm_window, confirm_button, confirm_timeout_ms,
+                                       dock_root=dock_root)
 
     if isinstance(widget, (QtWidgets.QTabBar, QtWidgets.QTabWidget)):
         if action in ("click", "select"):
@@ -666,7 +686,7 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
             return widget.tabText(index) if index >= 0 else ""
 
     if action == "browse file":
-        return browse_file(widget, value)
+        return browse_file(widget, value, dock_root=dock_root)
 
     if action == "read":
         if isinstance(widget, QtWidgets.QLineEdit):
@@ -686,8 +706,8 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
     if action == "click":
         if not isinstance(widget, QtWidgets.QAbstractButton):
             raise TypeError("Click requires an AbstractButton")
-        if not widget.isVisible():
-            raise RuntimeError("Click button is hidden. In Research, select a Visible + Enabled widget.")
+        if not widget_visible(widget, dock_root):
+            raise RuntimeError("Click button is hidden within its scope. In Research, select a Visible + Enabled widget.")
         if not widget.isEnabled():
             raise RuntimeError("Click button is disabled.")
         widget.click()
