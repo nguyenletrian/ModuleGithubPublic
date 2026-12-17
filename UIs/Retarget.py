@@ -458,6 +458,11 @@ def _validate_entries(records):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "Constraint":
             defaults = _module(kind).NormalizeSettings(defaults)
+        if kind == "MatchIKToFK" and settings.get("direction") != "fk_to_ik":
+            # The first revision exposed the same five names in reverse roles.
+            settings = dict(settings, source_role=settings.get("target_role", "Rig"),
+                            target_role=settings.get("source_role", "Rig"),
+                            direction="fk_to_ik")
         if kind in ("MatchRotate", "MatchChain", "MatchIKToFK"):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "SetValue" and "items" not in settings:
@@ -490,6 +495,8 @@ def _validate_entries(records):
         if kind == "MatchTransform":
             label = "Match Transform (Matrix)"
         if kind == "MatchChain" and label in ("Match rotate IK", "Match IK to FK"):
+            label = _module(kind).LABEL
+        if kind == "MatchIKToFK":
             label = _module(kind).LABEL
         if kind == "Clean":
             label = "Clean Scene"
@@ -1401,8 +1408,8 @@ def _module_field_columns(kind, descriptors):
     if kind in ("SetValue", "Transform", "PoleVector", "MatchRotatePair", "MatchRotate", "MatchChain", "MatchTransform", "Constraint", "Connect", "Bake", "Clean", "CleanAnimation"):
         return "", [], "", [], descriptors
     paired = {
-        "MatchIKToFK": (("source_role", "ik", "pole"), ("target_role", "start", "middle", "end"),
-                        "Source - IK", "Affect - FK / Joint"),
+        "MatchIKToFK": (("source_role", "start", "middle", "end"), ("target_role", "ik", "pole"),
+                        "Source - FK / Joint", "Affect - IK"),
         "CopyAttribute": (("source_role", "from"), ("target_role", "to"),
                           "From", "To"),
         "ScaleFromObjectDistance": (("source_role", "vertex1", "vertex2"),
@@ -2509,7 +2516,7 @@ class RetargetCard(QtWidgets.QFrame):
                     if way == "pick" and self.kind == "PoleVector"
                     else _pick_transform(target) if way == "pick"
                     else _pick_ik_chain_object(target, self.widgets[
-                        "source_role" if field_key in ("ik", "pole") else "target_role"][1],
+                        "target_role" if field_key in ("ik", "pole") else "source_role"][1],
                         _get_step(self.identifier).get("group_id", "")) if way == "ik_chain_pick"
                     else _pick_scale_vertex(target, self.widgets[
                         "source_role" if field_key in ("vertex1", "vertex2") else "target_role"][1],
