@@ -1264,6 +1264,8 @@ class SkinningBoard(QtWidgets.QWidget):
         dock_layout.setContentsMargins(0, 0, 0, 0)
         dock_layout.setSpacing(0)
         self.influences = InfluencePanel(self.influence_actions)
+        self._pending_brush_ui = None
+        self.influences._live_timer.timeout.connect(self._retry_brush_ui)
         dock_layout.addWidget(self.paint_scroll, 0)
         dock_layout.addWidget(self.influences, 1)
         self.workspace.addWidget(self.influence_actions)
@@ -1577,6 +1579,28 @@ class SkinningBoard(QtWidgets.QWidget):
             if action_id.startswith(("paint/locks/", "skin/bind/")):
                 self.influences.refresh()
 
+    def initialize_brush_ui(self, tools):
+        """Run legacy Load UI once per open; defer if Paint Skin is not initialized."""
+        self._pending_brush_ui = None
+        callback = tools["NLTA_Brush"].loadUi
+        try:
+            if callback() is False:
+                self._pending_brush_ui = callback
+        except RuntimeError as exc:
+            cmds.warning("Skinning Load UI: " + str(exc))
+
+    def _retry_brush_ui(self):
+        callback = self._pending_brush_ui
+        if callback is None:
+            return
+        if not cmds.artAttrSkinPaintCtx("artAttrSkinContext", exists=True):
+            return
+        self._pending_brush_ui = None
+        try:
+            callback()
+        except RuntimeError as exc:
+            cmds.warning("Skinning Load UI: " + str(exc))
+
     def showEvent(self, event):
         QtWidgets.QWidget.showEvent(self, event)
         self.influences.activate()
@@ -1806,8 +1830,8 @@ def _fit_board_height(board):
 def OpenWindow(tools, uis):
     """Reusable floating Skinning window, independent of the module host layout."""
     global _BOARD
-    # Opening the board is UI-only. Never change Maya's current tool or
-    # Paint Skin selection/painting submode here.
+    # Restore legacy brush defaults, but never activate a Maya tool or
+    # change the Paint Skin selection/painting submode here.
 
     if _BOARD is not None:
         try:
@@ -1815,6 +1839,7 @@ def OpenWindow(tools, uis):
             _fit_board_height(_BOARD)
             _BOARD.raise_()
             _BOARD.activateWindow()
+            _BOARD.initialize_brush_ui(tools)
             return _BOARD
         except RuntimeError:
             _BOARD = None
@@ -1868,6 +1893,7 @@ def OpenWindow(tools, uis):
     board.show()
     board.raise_()
     board.activateWindow()
+    board.initialize_brush_ui(tools)
     return board
 
 
