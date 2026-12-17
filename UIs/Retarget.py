@@ -52,6 +52,7 @@ STEP_FILES = (
     ("MatchRotatePair", "Retarget_MatchRotatePair.py"),
     ("MatchRotate", "Retarget_MatchRotate.py"),
     ("MatchChain", "Retarget_MatchChain.py"),
+    ("MatchIKToFK", "Retarget_MatchIKToFK.py"),
     ("CreateJoint", "Retarget_CreateJoint.py"),
     ("PoleVector", "Retarget_PoleVector.py"),
     ("Connect", "Retarget_Connect.py"),
@@ -121,7 +122,7 @@ def _default_steps():
     # Optional modules require an object/file or a later Bake stage.
     for step in steps:
         if step["kind"] in ("RenameFBX", "ScaleFromObjectDistance", "Bake", "MoveToFrame", "AddKey", "CleanAnimation", "Clean", "PythonFile", "Transform",
-                            "OffsetPosition", "SetValue", "CopyAttribute", "MatchTransform", "MatchRotatePair", "MatchRotate", "MatchChain", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint"):
+                            "OffsetPosition", "SetValue", "CopyAttribute", "MatchTransform", "MatchRotatePair", "MatchRotate", "MatchChain", "MatchIKToFK", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint"):
             step["enabled"] = False
     return steps
 
@@ -457,7 +458,7 @@ def _validate_entries(records):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "Constraint":
             defaults = _module(kind).NormalizeSettings(defaults)
-        if kind in ("MatchRotate", "MatchChain"):
+        if kind in ("MatchRotate", "MatchChain", "MatchIKToFK"):
             defaults = _module(kind).NormalizeSettings(settings)
         if kind == "SetValue" and "items" not in settings:
             defaults["items"] = ([{
@@ -1205,6 +1206,12 @@ def _validate_scale_pick(node, role, group_id=""):
             node, namespace, role.currentText(), expected, hint))
 
 
+def _pick_ik_chain_object(field, role, group_id=""):
+    node = _selected_pick_transform()
+    _validate_scale_pick(node, role, group_id)
+    field.setText(rt.leaf(node))
+
+
 def _pick_scale_reference(field, role, group_id=""):
     """Pick a point only from the selected measurement namespace."""
     selected = cmds.ls(selection=True, long=True, flatten=True) or []
@@ -1394,6 +1401,8 @@ def _module_field_columns(kind, descriptors):
     if kind in ("SetValue", "Transform", "PoleVector", "MatchRotatePair", "MatchRotate", "MatchChain", "MatchTransform", "Constraint", "Connect", "Bake", "Clean", "CleanAnimation"):
         return "", [], "", [], descriptors
     paired = {
+        "MatchIKToFK": (("source_role", "ik", "pole"), ("target_role", "start", "middle", "end"),
+                        "Source - IK", "Affect - FK / Joint"),
         "CopyAttribute": (("source_role", "from"), ("target_role", "to"),
                           "From", "To"),
         "ScaleFromObjectDistance": (("source_role", "vertex1", "vertex2"),
@@ -1880,7 +1889,7 @@ class RetargetCard(QtWidgets.QFrame):
         detail.setContentsMargins(7, 5, 5, 3)
         detail.setSpacing(6)
         self.name = None
-        if self.kind not in ("Note", "MatchTransform", "MatchRotate", "MatchChain", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint", "Bake", "Clean", "CleanAnimation"):
+        if self.kind not in ("Note", "MatchTransform", "MatchRotate", "MatchChain", "MatchIKToFK", "CreateJoint", "MatchSavedMatrix", "PoleVector", "Connect", "Constraint", "Bake", "Clean", "CleanAnimation"):
             name_label = QtWidgets.QLabel("Group Name" if self.kind == "Group" else "Module Name")
             detail.addWidget(name_label)
             self.name = QtWidgets.QLineEdit(record["name"])
@@ -2473,6 +2482,8 @@ class RetargetCard(QtWidgets.QFrame):
             modes = [("Pick", "pick")]
         elif kind == "copy_object":
             modes = [("Pick", "copy_object")]
+        elif kind == "ik_chain_pick":
+            modes = [("Pick", "ik_chain_pick")]
         elif kind == "pick_vertex":
             modes = [("Pick", "pick_vertex")]
         elif kind == "pick_ref":
@@ -2497,6 +2508,9 @@ class RetargetCard(QtWidgets.QFrame):
                     else _pick_constraint_object(target, self.widgets["source_role"][1])
                     if way == "pick" and self.kind == "PoleVector"
                     else _pick_transform(target) if way == "pick"
+                    else _pick_ik_chain_object(target, self.widgets[
+                        "source_role" if field_key in ("ik", "pole") else "target_role"][1],
+                        _get_step(self.identifier).get("group_id", "")) if way == "ik_chain_pick"
                     else _pick_scale_vertex(target, self.widgets[
                         "source_role" if field_key in ("vertex1", "vertex2") else "target_role"][1],
                         _get_step(self.identifier).get("group_id", ""))
@@ -3556,7 +3570,7 @@ class RetargetCard(QtWidgets.QFrame):
             values = _module("Constraint").NormalizeSettings(values)
         elif self.kind == "MatchTransform":
             values = {"pairs": values.get("pairs", [])}
-        elif self.kind in ("MatchRotate", "MatchChain"):
+        elif self.kind in ("MatchRotate", "MatchChain", "MatchIKToFK"):
             values = _module(self.kind).NormalizeSettings(values)
         return {"name": name, "order": self.order.value(),
                 "enabled": self.enabled.isChecked() if self.enabled is not None else False,
