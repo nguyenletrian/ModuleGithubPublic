@@ -491,7 +491,7 @@ def ReadUIData(*args):
 
 def ClearDetail():
     for key in ("name", "type", "showText", "windowName", "parentName",
-                "module", "moduleFile", "rootPath"):
+                "module", "moduleFile", "rootPath", "widgetState"):
         field = UI.get(key)
         if field is not None:
             field.clear()
@@ -536,6 +536,20 @@ def _LoadWorkspaceHierarchy(scope, generation):
         cmds.warning("Research: cannot load dock: {}".format(error))
 
 
+def WidgetState(widget):
+    """Current Qt state using the same visibility/enablement as Click."""
+    try:
+        if widget is None:
+            return "Unavailable"
+        if not widget.isVisible():
+            return "Hidden"
+        if not widget.isEnabled():
+            return "Disabled"
+        return "Visible"
+    except (RuntimeError, ReferenceError, AttributeError, TypeError):
+        return "Unavailable"
+
+
 def _PopulateHierarchy(window, scope):
     tree = UI["tree"]
     UI["scopeRoot"] = window
@@ -546,7 +560,7 @@ def _PopulateHierarchy(window, scope):
             name = widget.objectName() or "(Unnamed)"
             widgetType = widget.metaObject().className()
             display = str(GetUIDisplay(widget)).replace("\n", " ")
-            values = [name, widgetType, display[:150]]
+            values = [name, widgetType, display[:150], WidgetState(widget)]
             item = QtWidgets.QTreeWidgetItem(
                 tree if parentItem is None else parentItem, values
             )
@@ -558,7 +572,7 @@ def _PopulateHierarchy(window, scope):
             for entry in GetQtDataEntries(widget):
                 childItem = QtWidgets.QTreeWidgetItem(item, [
                     entry["name"], entry["type"],
-                    entry["text"].replace("\n", " ")[:150]
+                    entry["text"].replace("\n", " ")[:150], ""
                 ])
                 childItem.setData(0, QtCore.Qt.UserRole, widget)
                 childItem.setData(0, QtCore.Qt.UserRole + 1, entry)
@@ -586,8 +600,11 @@ def FindUI(*args):
     # Quotes are literal. Never evaluate or parse the user's search string.
     keyword = search.text().strip().casefold()
     selectedType = typeFilter.currentText()
+    active_filter = UI.get("activeOnly")
+    active_only = active_filter is not None and active_filter.isChecked()
+    state_cache = {}
     typeMap = {
-        "Button": (QtWidgets.QPushButton, QtWidgets.QToolButton),
+        "Button": (QtWidgets.QAbstractButton,),
         "Input": (QtWidgets.QLineEdit, QtWidgets.QTextEdit,
                   QtWidgets.QPlainTextEdit, QtWidgets.QSpinBox,
                   QtWidgets.QDoubleSpinBox),
@@ -603,6 +620,9 @@ def FindUI(*args):
         if widget is None:
             return False
         try:
+            if selectedType == "Button":
+                return (isinstance(widget, QtWidgets.QAbstractButton) and
+                        not isinstance(widget, (QtWidgets.QCheckBox, QtWidgets.QRadioButton)))
             if selectedType == "Layout":
                 return (isinstance(widget, QtWidgets.QWidget) and
                         any(isinstance(child, QtWidgets.QWidget)
@@ -615,6 +635,25 @@ def FindUI(*args):
             # Window was closed/rebuilt; its Qt wrapper may be invalid.
             return False
 
+    def MatchesRowLabel(item, widget):
+        # A textless icon can be identified by its sibling row caption.
+        if not keyword or not isinstance(widget, QtWidgets.QAbstractButton):
+            return False
+        if item.data(0, QtCore.Qt.UserRole + 1):
+            return False
+        parent = item.parent()
+        if parent is None:
+            return False
+        for i in range(parent.childCount()):
+            sibling = parent.child(i)
+            if sibling.data(0, QtCore.Qt.UserRole + 1):
+                continue
+            if isinstance(sibling.data(0, QtCore.Qt.UserRole), QtWidgets.QLabel):
+                text = str(sibling.data(2, QtCore.Qt.UserRole) or sibling.text(2)).casefold()
+                if keyword in text:
+                    return True
+        return False
+
     def FilterItem(item):
         # Use the cached tree text, not widget.text(), so the filter
         # never calls a potentially deleted widget just to search text.
@@ -622,8 +661,17 @@ def FindUI(*args):
             name = item.text(0).casefold()
             display = str(item.data(2, QtCore.Qt.UserRole) or item.text(2)).casefold()
             widget = item.data(0, QtCore.Qt.UserRole)
-            matched = (not keyword or keyword in name or keyword in display)
+            key = id(widget)
+            if key not in state_cache:
+                state_cache[key] = WidgetState(widget)
+            state = state_cache[key]
+            if not item.data(0, QtCore.Qt.UserRole + 1):
+                item.setText(3, state)
+            matched = (not keyword or keyword in name or keyword in display or
+                       MatchesRowLabel(item, widget))
             matched = matched and MatchType(widget)
+            if active_only:
+                matched = matched and state == "Visible"
 
             childMatch = False
             for i in range(item.childCount()):
@@ -642,6 +690,11 @@ def FindUI(*args):
     try:
         for i in range(tree.topLevelItemCount()):
             FilterItem(tree.topLevelItem(i))
+        current = tree.currentItem()
+        if active_only and current is not None and (
+                current.isHidden() or WidgetState(current.data(0, QtCore.Qt.UserRole)) != "Visible"):
+            tree.setCurrentItem(None)
+            tree.clearSelection()
     finally:
         tree.setUpdatesEnabled(True)
 
@@ -667,8 +720,10 @@ def GetRootPath(moduleFile):
 
 def InspectUI(*args):
     global UI
-    for key in ("showText", "windowName", "module", "moduleFile", "rootPath"):
-        UI[key].clear()
+    for key in ("showText", "windowName", "module", "moduleFile", "rootPath", "widgetState"):
+        field = UI.get(key)
+        if field is not None:
+            field.clear()
 
     item = UI["tree"].currentItem()
     if item is None:
@@ -679,6 +734,9 @@ def InspectUI(*args):
 
     try:
         extra = item.data(0, QtCore.Qt.UserRole + 1)
+        state = WidgetState(widget)
+        if not extra:
+            item.setText(3, state)
         window = widget.window()
         moduleName = type(widget).__module__
         moduleObj = sys.modules.get(moduleName)
@@ -705,10 +763,12 @@ def InspectUI(*args):
             "windowName": UI.get("scopeTitle") or (window.windowTitle() if window else ""),
             "module": moduleName,
             "moduleFile": moduleFile,
-            "rootPath": GetRootPath(moduleFile)
+            "rootPath": GetRootPath(moduleFile),
+            "widgetState": state if not extra else "Owner: " + state,
         }
         for key, value in values.items():
-            UI[key].setText(str(value))
+            if key in UI:
+                UI[key].setText(str(value))
     except (RuntimeError, ReferenceError, AttributeError, TypeError) as error:
         cmds.warning("InspectUI failed: {}".format(error))
 
@@ -1268,10 +1328,13 @@ def IconGeneratorLocator(widget, previous, target_show):
         selected_options = dict(options)
         if len(found) > 1 and widget.isVisible():
             try:
-                visible = helper.find_candidates(*args, anchor_side=side, visible_only=True, **options)
-                if widget in visible and len(visible) < len(found):
-                    found = visible
-                    selected_options["visible_only"] = True
+                filters = {"visible_only": True}
+                if widget.isEnabled():
+                    filters["enabled_only"] = True
+                active = helper.find_candidates(*args, anchor_side=side, **filters, **options)
+                if widget in active and len(active) < len(found):
+                    found = active
+                    selected_options.update(filters)
             except (RuntimeError, ReferenceError, TypeError, AttributeError, ValueError):
                 pass
         result = (anchor_type, show, side, target_text, selected_options)
@@ -1447,6 +1510,7 @@ def InstallScriptHelper(script_path):
                 "507aff333ce77ce31649a73cd54a2a5b86ea0f06",  # Pre-workspace-control helper
                 "6cdab2e598102a6ce996579a6202aa072f7d642e",  # Workspace control helper
                 "5cc42f52a0f2decfcdb6418962766e68aeaa9501",  # Following-label icon helper
+                "d1275796e342f71eaaacfba3a52630dde7995b18",  # Guarded occurrence helper
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -2214,13 +2278,20 @@ def _BuildResearchWidget():
         "All Widgets", "Button", "Input", "ComboBox", "CheckBox",
         "RadioButton", "Label", "Layout", "Other"
     ])
-    leftLayout.addWidget(UI["typeFilter"])
+    filterRow = QtWidgets.QHBoxLayout()
+    filterRow.addWidget(UI["typeFilter"], 1)
+    UI["activeOnly"] = QtWidgets.QCheckBox("Visible + Enabled")
+    UI["activeOnly"].setToolTip("Show widgets that are visible and enabled in Qt. Uncheck to inspect inactive widgets.")
+    filterRow.addWidget(UI["activeOnly"])
+    leftLayout.addLayout(filterRow)
 
     UI["tree"] = QtWidgets.QTreeWidget()
-    UI["tree"].setHeaderLabels(["UI Name", "Type", "Display"])
-    UI["tree"].setColumnWidth(0, 220)
-    UI["tree"].setColumnWidth(1, 140)
+    UI["tree"].setHeaderLabels(["UI Name", "Type", "Display", "State"])
+    UI["tree"].setColumnWidth(0, 190)
+    UI["tree"].setColumnWidth(1, 125)
     UI["tree"].setColumnWidth(2, 220)
+    UI["tree"].setColumnWidth(3, 85)
+    UI["tree"].header().moveSection(3, 2)
     UI["tree"].setAlternatingRowColors(True)
     UI["tree"].setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
     leftLayout.addWidget(UI["tree"])
@@ -2233,7 +2304,8 @@ def _BuildResearchWidget():
     form = QtWidgets.QFormLayout()
     fields = [
         ("Window", "windowName"),
-        ("Show Text", "showText"),        
+        ("Show Text", "showText"),
+        ("State", "widgetState"),
         ("Root Path", "rootPath"),
         ("Class Module", "module"),
         ("Module File", "moduleFile"),        
@@ -2241,6 +2313,8 @@ def _BuildResearchWidget():
     for label, key in fields:
         field = QtWidgets.QLineEdit()
         #field.setReadOnly(key not in {"showText", "rootPath"})
+        if key == "widgetState":
+            field.setReadOnly(True)
         UI[key] = field
         form.addRow(label, field)
     UI["module"].setPlaceholderText("Module, absolute source path, or Launching: ...")
@@ -2377,6 +2451,7 @@ def _BuildResearchWidget():
     _ConnectResearch(UI["search"].returnPressed, FindUI)
     _ConnectResearch(UI["find"].clicked, FindUI)
     _ConnectResearch(UI["typeFilter"].currentIndexChanged, FindUI)
+    _ConnectResearch(UI["activeOnly"].toggled, FindUI)
     _ConnectResearch(UI["tree"].currentItemChanged, InspectUI)
     _ConnectResearch(UI["sourceResults"].itemDoubleClicked, OpenSourceResult)
     _ConnectResearch(UI["tree"].currentItemChanged, UpdateGeneratorFromSelection)

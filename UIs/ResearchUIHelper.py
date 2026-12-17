@@ -197,7 +197,7 @@ def scope_widgets(root):
 
 def find_candidates(window_title, target_type, target_show="", previous_type="", previous_show="",
                     target_name="", optional=False, anchor_side="previous",
-                    target_class="", parent_class="", visible_only=False):
+                    target_class="", parent_class="", visible_only=False, enabled_only=False):
     """Return matching widgets in Qt hierarchy order without performing actions."""
     if anchor_side not in ("previous", "following", "row"):
         raise ValueError("Unknown anchor side: {!r}".format(anchor_side))
@@ -223,6 +223,8 @@ def find_candidates(window_title, target_type, target_show="", previous_type="",
                 if parent is None or parent.metaObject().className() != parent_class:
                     continue
             if visible_only and not widget.isVisible():
+                continue
+            if enabled_only and not widget.isEnabled():
                 continue
             if target_name:
                 if widget.objectName() != target_name:
@@ -251,7 +253,8 @@ def find_candidates(window_title, target_type, target_show="", previous_type="",
 
 def locate(window_title, target_type, target_show="", previous_type="", previous_show="",
            target_name="", optional=False, anchor_side="previous", target_class="",
-           parent_class="", visible_only=False, match_index=None, match_count=None):
+           parent_class="", visible_only=False, match_index=None, match_count=None,
+           enabled_only=False):
     """Resolve a unique widget or an explicitly indexed, count-guarded match."""
     if match_index is not None or match_count is not None:
         if (type(match_index) is not int or type(match_count) is not int or
@@ -260,7 +263,8 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
     candidates = find_candidates(
         window_title, target_type, target_show, previous_type, previous_show,
         target_name=target_name, optional=optional, anchor_side=anchor_side,
-        target_class=target_class, parent_class=parent_class, visible_only=visible_only)
+        target_class=target_class, parent_class=parent_class, visible_only=visible_only,
+        enabled_only=enabled_only)
     if not candidates and optional:
         return None
     if match_index is not None:
@@ -597,7 +601,7 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
              action="Read", value=None, target_name="", optional=False,
              confirm_window="", confirm_button="", confirm_timeout_ms=1500,
              anchor_side="previous", target_class="", parent_class="", visible_only=False,
-             match_index=None, match_count=None):
+             match_index=None, match_count=None, enabled_only=False):
     """Find exactly one widget and perform an action.
 
     Supported: Read, Click, Fill (legacy), Check, Uncheck, Select, Set Value, Browse File.
@@ -611,7 +615,7 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
     widget = locate(window_title, target_type, target_show, previous_type, previous_show,
                     target_name=target_name, optional=optional, anchor_side=anchor_side,
                     target_class=target_class, parent_class=parent_class, visible_only=visible_only,
-                    match_index=match_index, match_count=match_count)
+                    match_index=match_index, match_count=match_count, enabled_only=enabled_only)
     if widget is None:
         return None
     if confirm_window:
@@ -645,8 +649,10 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
     if action == "click":
         if not isinstance(widget, QtWidgets.QAbstractButton):
             raise TypeError("Click requires an AbstractButton")
-        if not widget.isVisible() or not widget.isEnabled():
-            raise RuntimeError("Click button is hidden or disabled")
+        if not widget.isVisible():
+            raise RuntimeError("Click button is hidden. In Research, select a Visible + Enabled widget.")
+        if not widget.isEnabled():
+            raise RuntimeError("Click button is disabled.")
         widget.click()
         return True
 
