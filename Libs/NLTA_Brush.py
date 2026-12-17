@@ -9,10 +9,15 @@ for module in [NLTA_General, NLTA_Mesh, NLTA_Skinning, NLTA_GraphSkinning]:
     importlib.reload(module)
 
 
-def loadUi(*arr):   
+def loadUi(*arr):
+    """Restore the legacy brush settings without activating a Maya tool."""
+    mel.eval('setObjectPickMask "Joint" false;')
+    if not cmds.artAttrSkinPaintCtx("artAttrSkinContext", exists=True):
+        return False
     mel.eval('artAttrSkinPaintCtx -e -minvalue -1 -useColorRamp 1 -colorRamp "1,0,0,1,1,1,0.5,0,0.8,1,1,0.7,0,0.6,1,0,.5,0,0.4,1,0,0,1,0,1"  -rampMaxColor .57 .57 .57  artAttrSkinContext;')
     cmds.artAttrSkinPaintCtx("artAttrSkinContext", e=True, opacity=1)
-    mel.eval('setObjectPickMask "Joint" false;')
+    return True
+
 
 def ChangeOpacity(ui,*arr):
     value = cmds.floatSliderGrp(ui,query=True,value=True)
