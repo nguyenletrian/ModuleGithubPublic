@@ -2844,7 +2844,7 @@ class RetargetCard(QtWidgets.QFrame):
             namespace_row = QtWidgets.QHBoxLayout()
             namespace_row.setSpacing(6)
             for key, title in (("from_role", "Control Namespace" if self.kind == "MatchChain" else "Source Namespace"),
-                               ("to_role", "Joint Namespace" if self.kind == "MatchChain" else "Affect Namespace")):
+                               ("to_role", "Joint / FK Namespace" if self.kind == "MatchChain" else "Affect Namespace")):
                 column = QtWidgets.QVBoxLayout()
                 column.setSpacing(3)
                 label = QtWidgets.QLabel(title)
@@ -2864,7 +2864,7 @@ class RetargetCard(QtWidgets.QFrame):
                 namespace_row.addLayout(column, 1)
             parent.addLayout(namespace_row)
             if self.kind == "MatchChain":
-                label = QtWidgets.QLabel("Root to End | Last Control = IK Goal | Control Bend Plane | Rotation Only")
+                label = QtWidgets.QLabel("Root to End | Last Source = IK Goal | Joint / FK Control Affect | Rotation Only")
                 label.setWordWrap(True)
                 parent.addWidget(label)
         self.rotate_pair_container = RetargetPairContainer(self)
@@ -2911,10 +2911,7 @@ class RetargetCard(QtWidgets.QFrame):
         role_key = {"Rig": "new_namespace", "Anim": "old_animations_namespace",
                     "REF": "reference_pose_namespace"}[role.currentText()]
         namespace = str(general.get(role_key) or "").strip(":")
-        selected = cmds.ls(selection=True, long=True, objectsOnly=True) or []
-        if len(selected) != 1 or cmds.nodeType(selected[0]) not in ("transform", "joint"):
-            raise ValueError("Select exactly one Maya transform or joint.")
-        node = selected[0].split("|")[-1]
+        node = _selected_pick_transform().split("|")[-1]
         if node.rpartition(":")[0].lstrip(":") != namespace:
             raise ValueError("Pick an object in {} namespace ({}) for {}.".format(
                 role.currentText(), namespace, "Source" if key == "from_role" else "Affect"))
@@ -3039,7 +3036,7 @@ class RetargetCard(QtWidgets.QFrame):
                 title.setToolTip("Read transform from this object" if side == "from"
                                  else "Apply selected transform channels to this object")
                 column.addWidget(title)
-            fields = [(side, ("Control" if side == "from" else "Joint") if self.kind == "MatchChain" else side.title())]
+            fields = [(side, ("Control" if side == "from" else "Joint / FK Control") if self.kind == "MatchChain" else side.title())]
             if vector:
                 fields.append((side + "_child", side.title() + " Child"))
             for key, placeholder in fields:
