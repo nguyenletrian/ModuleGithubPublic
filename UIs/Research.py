@@ -1195,26 +1195,28 @@ _MUTABLE_GENERATOR_TYPES = {
 }
 
 
-def StableGeneratorAnchor(widget, previous):
+def StableGeneratorAnchor(widget, previous, allow_following=False):
     """Check the exact helper locator before dropping mutable target text."""
-    path = HelperSourcePath()
-    spec = importlib.util.spec_from_file_location("_NLTA_ResearchLocatorCheck", str(path))
-    helper = importlib.util.module_from_spec(spec)
-    exec(compile(path.read_bytes(), str(path), "exec"), helper.__dict__)
-    anchors = ([previous] if previous is not None else []) + helper.preceding(widget)
+    helper = _LoadResearchHelper()
+    anchors = []
+    if allow_following:
+        anchors.extend(("following", label) for label in helper.following_labels(widget))
+    anchors.extend(("previous", label) for label in
+                   ([previous] if previous is not None else []) + helper.preceding(widget))
     seen = set()
-    for anchor in anchors:
+    for side, anchor in anchors:
         if not isinstance(anchor, (QtWidgets.QLabel, QtWidgets.QAbstractButton)):
             continue
         anchor_type = WidgetKind(anchor)
         anchor_show = helper.widget_show(anchor)
-        key = (anchor_type, anchor_show)
+        key = (anchor_type, anchor_show, side)
         if not anchor_show or key in seen:
             continue
         seen.add(key)
         try:
             found = helper.locate(UI.get("scopeTitle") or widget.window().windowTitle(), WidgetKind(widget),
-                                  previous_type=anchor_type, previous_show=anchor_show)
+                                  previous_type=anchor_type, previous_show=anchor_show,
+                                  anchor_side=side)
             if found == widget:
                 return key
         except RuntimeError:
@@ -1246,6 +1248,14 @@ def GeneratorActionValue(widget):
     return "Read", ""
 
 
+def _SetGeneratorAnchorSide(side):
+    UI["genAnchorSide"] = side
+    prefix = "Following" if side == "following" else "Previous"
+    for key, suffix in (("genPrevTypeLabel", "Type"), ("genPrevShowLabel", "Show")):
+        if UI.get(key) is not None:
+            UI[key].setText(prefix + " " + suffix)
+
+
 def UpdateGeneratorFromSelection(*args):
     fields = ("genPrevType", "genPrevShow", "genTargetType", "genTargetShow", "genTargetName")
     if not all(UI.get(k) is not None for k in fields):
@@ -1254,6 +1264,7 @@ def UpdateGeneratorFromSelection(*args):
     target = item.data(0, QtCore.Qt.UserRole) if item else None
     for key in fields:
         UI[key].clear()
+    _SetGeneratorAnchorSide("previous")
     UI["genValue"].clear()
     UI["genOptional"].setChecked(False)
     UI["genConfirm"].setChecked(False)
@@ -1284,17 +1295,23 @@ def UpdateGeneratorFromSelection(*args):
         target_show = str(GetUIDisplay(target))
         if isinstance(target, QtWidgets.QLineEdit) and target.echoMode() != QtWidgets.QLineEdit.Normal:
             target_show = target.placeholderText()
-        if target_type in _MUTABLE_GENERATOR_TYPES:
+        icon_button = isinstance(target, QtWidgets.QAbstractButton) and not target.text().strip()
+        if target_type in _MUTABLE_GENERATOR_TYPES or (icon_button and not target_name):
             if target_name:
                 target_show = ""
             else:
                 try:
-                    anchor = StableGeneratorAnchor(target, previous)
+                    anchor = StableGeneratorAnchor(target, previous, allow_following=icon_button)
                 except (OSError, ImportError, AttributeError, RuntimeError, TypeError, ValueError):
                     anchor = None
                 if anchor is not None:
-                    previous_type, previous_show = anchor
+                    previous_type, previous_show, side = anchor
+                    _SetGeneratorAnchorSide(side)
                     target_show = ""
+                elif icon_button:
+                    previous_type, previous_show = "", ""
+                    if not target_show:
+                        cmds.warning("Research: icon has no unique name or adjacent label.")
                 else:
                     cmds.warning("Research: no unique stable locator; Target Show may change.")
         UI["genPrevType"].setText(previous_type)
@@ -1342,6 +1359,7 @@ def InstallScriptHelper(script_path):
                 "7ca8a4e3e120230bfff71aa18c125c06849fa355",  # Object Name
                 "472dfdcc954b8e131c0b4aa41010ab1f38113345",  # Confirm Dialog
                 "507aff333ce77ce31649a73cd54a2a5b86ea0f06",  # Pre-workspace-control helper
+                "6cdab2e598102a6ce996579a6202aa072f7d642e",  # Workspace control helper
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -1360,7 +1378,9 @@ try:
     result = ResearchUIHelper.locate(**_research_find)
 except RuntimeError as error:
     # A zero-candidate or multi-candidate result needs a safer Qt fallback.
-    if _research_find.get('target_name') or 'candidate' not in str(error).lower():
+    if (_research_find.get('target_name') or
+            _research_find.get('anchor_side') == 'following' or
+            'candidate' not in str(error).lower()):
         raise
     _result_error = str(error)
     result = None
@@ -1569,6 +1589,8 @@ def GenerateUICode(*args):
     ]
     if targetName:
         params.append("    target_name={!r},".format(targetName))
+    elif UI.get("genAnchorSide") == "following" and prevShow:
+        params.append("    anchor_side='following',")
     if UI["genOptional"].isChecked() and not (method == "interact" and action == "Double Click"):
         params.append("    optional=True,")
     if method == "interact" and action == "Click" and UI["genConfirm"].isVisible() and UI["genConfirm"].isChecked():
@@ -2182,6 +2204,9 @@ def _BuildResearchWidget():
         field = QtWidgets.QLineEdit()
         UI[key] = field
         generator.addRow(label, field)
+        if key in ("genPrevType", "genPrevShow"):
+            UI[key + "Label"] = generator.labelForField(field)
+    UI["genAnchorSide"] = "previous"
     UI["genTargetName"].setPlaceholderText("Unique Qt objectName (preferred)")
     UI["genMode"] = QtWidgets.QComboBox()
     UI["genMode"].addItems(["Get Widget", "Get Action"])

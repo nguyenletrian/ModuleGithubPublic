@@ -29,7 +29,9 @@ def widget_show(widget):
     if isinstance(widget, (QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
         return widget.placeholderText() or widget.toPlainText()
     if isinstance(widget, QtWidgets.QComboBox): return widget.currentText()
-    if isinstance(widget, QtWidgets.QAbstractButton): return widget.text()
+    if isinstance(widget, QtWidgets.QAbstractButton):
+        return (widget.text() or widget.toolTip() or
+                widget.accessibleName() or widget.whatsThis())
     if isinstance(widget, QtWidgets.QLabel): return widget.text()
     if isinstance(widget, QtWidgets.QGroupBox): return widget.title()
     if isinstance(widget, QtWidgets.QAbstractSpinBox): return widget.text()
@@ -57,6 +59,39 @@ def preceding(widget):
     siblings = [w for w in parent.children() if isinstance(w, QtWidgets.QWidget)]
     if widget in siblings and siblings.index(widget) > 0:
         results.append(siblings[siblings.index(widget) - 1])
+    return results
+
+
+def following_labels(widget):
+    """Return immediately following text labels in the same widget parent."""
+    parent = widget.parentWidget()
+    if parent is None:
+        return []
+    results = []
+
+    def add(candidate):
+        if (isinstance(candidate, QtWidgets.QLabel) and
+                candidate.parentWidget() == parent and candidate.text().strip() and
+                candidate not in results):
+            results.append(candidate)
+
+    layout = parent.layout()
+    if layout:
+        for i in range(layout.count() - 1):
+            part = layout.itemAt(i)
+            if part and part.widget() is widget:
+                # A spacer may separate the icon and its caption.
+                for j in range(i + 1, layout.count()):
+                    after = layout.itemAt(j)
+                    if after and after.widget():
+                        add(after.widget())
+                        break
+                    if after and after.layout():
+                        break
+                break
+    siblings = [w for w in parent.children() if isinstance(w, QtWidgets.QWidget)]
+    if widget in siblings and siblings.index(widget) + 1 < len(siblings):
+        add(siblings[siblings.index(widget) + 1])
     return results
 
 
@@ -152,8 +187,12 @@ def scope_widgets(root):
 
 
 def locate(window_title, target_type, target_show="", previous_type="", previous_show="",
-           target_name="", optional=False):
+           target_name="", optional=False, anchor_side="previous"):
     """Return None only for a missing window or widget when optional=True."""
+    if anchor_side not in ("previous", "following"):
+        raise ValueError("Unknown anchor side: {!r}".format(anchor_side))
+    if anchor_side == "following" and (not previous_show or target_name):
+        raise ValueError("A following-label locator requires a label and no objectName.")
     root = window_scope(window_title, optional=optional)
     if root is None:
         return None
@@ -180,9 +219,10 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
                 elif not matches_show(widget, target_show):
                     continue
                 if previous_type or previous_show:
+                    anchors = following_labels(widget) if anchor_side == "following" else preceding(widget)
                     if not any((not previous_type or widget_kind(prev) == previous_type) and
                                matches_show(prev, previous_show)
-                               for prev in preceding(widget)):
+                               for prev in anchors):
                         continue
             candidates.append(widget)
         except (RuntimeError, TypeError):
@@ -516,7 +556,8 @@ def click_with_confirmation(widget, confirm_window, confirm_button, confirm_time
 
 def interact(window_title, target_type, target_show="", previous_type="", previous_show="",
              action="Read", value=None, target_name="", optional=False,
-             confirm_window="", confirm_button="", confirm_timeout_ms=1500):
+             confirm_window="", confirm_button="", confirm_timeout_ms=1500,
+             anchor_side="previous"):
     """Find exactly one widget and perform an action.
 
     Supported: Read, Click, Fill (legacy), Check, Uncheck, Select, Set Value, Browse File.
@@ -528,7 +569,7 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
         if action != "click" or not (confirm_window and confirm_button):
             raise ValueError("Confirm Dialog requires Click and both window/button names")
     widget = locate(window_title, target_type, target_show, previous_type, previous_show,
-                    target_name=target_name, optional=optional)
+                    target_name=target_name, optional=optional, anchor_side=anchor_side)
     if widget is None:
         return None
     if confirm_window:
