@@ -188,6 +188,43 @@ def window_scope(window_title, optional=False):
     return windows[0]
 
 
+def close_window(window_title, optional=False):
+    """Close the exact tool window or Maya dock, using its native close event."""
+    if window_title.startswith(WORKSPACE_PREFIX):
+        import maya.cmds as cmds
+        name = window_title[len(WORKSPACE_PREFIX):]
+        if not cmds.workspaceControl(name, exists=True):
+            if optional:
+                return None
+            raise RuntimeError("Workspace control not found: {!r}".format(name))
+        cmds.workspaceControl(name, edit=True, close=True)
+        if (cmds.workspaceControl(name, exists=True) and
+                cmds.workspaceControl(name, query=True, visible=True)):
+            raise RuntimeError("Workspace control did not close: {!r}".format(name))
+        return True
+
+    window = window_scope(window_title, optional=optional)
+    if window is None:
+        return None
+
+    # Close a tool window, not the entire Maya application.
+    try:
+        import maya.OpenMayaUI as omui
+        try:
+            from shiboken6 import getCppPointer
+        except ImportError:
+            from shiboken2 import getCppPointer
+        main_pointer = omui.MQtUtil.mainWindow()
+        if main_pointer and int(getCppPointer(window)[0]) == int(main_pointer):
+            raise RuntimeError("Close Window: cannot close the Maya main window.")
+    except ImportError:
+        pass
+
+    if not window.close():
+        raise RuntimeError("Window declined Close: {!r}".format(window_title))
+    return True
+
+
 def scope_widgets(root):
     # A dock is a child of Maya's main window, not its own top-level window.
     # Exclude separate dialogs, and never search sibling docks.

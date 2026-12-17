@@ -554,6 +554,8 @@ def _PopulateHierarchy(window, scope):
     tree = UI["tree"]
     UI["scopeRoot"] = window
     UI["scopeTitle"] = scope
+    if UI.get("windowName") is not None:
+        UI["windowName"].setText(scope)
 
     def AddWidget(widget, parentItem=None):
         try:
@@ -1511,6 +1513,7 @@ def InstallScriptHelper(script_path):
                 "6cdab2e598102a6ce996579a6202aa072f7d642e",  # Workspace control helper
                 "5cc42f52a0f2decfcdb6418962766e68aeaa9501",  # Following-label icon helper
                 "d1275796e342f71eaaacfba3a52630dde7995b18",  # Guarded occurrence helper
+                "517e61ff2f2dcaa574c601395a5c28f27e0afa96",  # Visibility / enablement helper
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -1714,6 +1717,19 @@ def GenerateUICode(*args):
     mode = UI["genMode"].currentText()
     action = UI["genAction"].currentText()
 
+    if mode == "Get Action" and action == "Close Window":
+        windowTitle = windowTitle or UI.get("scopeTitle", "")
+        if not windowTitle:
+            cmds.warning("Get Code: select the window or dock to close.")
+            return
+        params = ["    window_title={!r},".format(windowTitle)]
+        if UI["genOptional"].isChecked():
+            params.append("    optional=True,")
+        source = "result = ResearchUIHelper.close_window(\n{}\n)\n".format("\n".join(params))
+        UI["generatedCode"].setPlainText(source)
+        print("NLTA Research: generated Close Window code.")
+        return source
+
     if not windowTitle or not targetType:
         cmds.warning("Get Code: select a UI with Window and Target Type first.")
         return
@@ -1810,6 +1826,9 @@ def UpdateGeneratorMode(*args):
     is_action = UI["genMode"].currentText() == "Get Action"
     UI["genAction"].setEnabled(is_action)
     action = UI["genAction"].currentText()
+    close_window = is_action and action == "Close Window"
+    for key in ("genPrevType", "genPrevShow", "genTargetType", "genTargetShow", "genTargetName"):
+        UI[key].setEnabled(not close_window)
     has_value = is_action and action in ("Fill", "Select", "Set Value", "Browse File")
     if action == "Select" and UI["genTargetType"].text() == "QRadioButton":
         has_value = False
@@ -2384,7 +2403,8 @@ def _BuildResearchWidget():
     generator.addRow("Output", UI["genMode"])
     UI["genAction"] = QtWidgets.QComboBox()
     UI["genAction"].addItems([
-        "Fill", "Click", "Double Click", "Read", "Check", "Uncheck", "Select", "Set Value", "Browse File"
+        "Fill", "Click", "Double Click", "Read", "Check", "Uncheck", "Select", "Set Value",
+        "Browse File", "Close Window"
     ])
     generator.addRow("Action", UI["genAction"])
     UI["genValueLabel"] = QtWidgets.QLabel("Value")
