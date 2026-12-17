@@ -28,17 +28,27 @@ def _data_path(data):
     return os.path.normpath(entry["path"])
 
 
+def _ref_names(value):
+    """One reference per line; keep selection order and ignore exact duplicates."""
+    lines = value if isinstance(value, (list, tuple)) else str(value or "").splitlines()
+    return list(dict.fromkeys(str(name).strip() for name in lines if str(name).strip()))
+
+
+def _ref_text(value):
+    return "\n".join(_ref_names(value))
+
+
 def _normalize(record):
     # Keep original source names; old Targets become fallback destinations.
     if "objs_backup" not in record and "ref_backup" not in record:
         return {"objects": record.get("objects", ""),
                 "objs_backup": record.get("targets", ""),
-                "ref": record.get("ref", ""), "ref_backup": "",
+                "ref": _ref_text(record.get("ref", "")), "ref_backup": "",
                 "offset": bool(record.get("offset", True))}
     return {"objects": record.get("objects", ""),
             "objs_backup": record.get("objs_backup", ""),
-            "ref": record.get("ref", ""),
-            "ref_backup": record.get("ref_backup", ""),
+            "ref": _ref_text(record.get("ref", "")),
+            "ref_backup": _ref_text(record.get("ref_backup", "")),
             "offset": bool(record.get("offset", True))}
 
 
@@ -61,7 +71,7 @@ def _backup_path(data):
 
 
 def _record_key(record):
-    return (tuple(sorted(_objects(record))), record.get("ref", "").strip(),
+    return (tuple(sorted(_objects(record))), tuple(sorted(_ref_names(record.get("ref", "")))),
             bool(record.get("offset", True)))
 
 
@@ -71,11 +81,15 @@ def _legacy_backup_path(record, folder):
     return os.path.join(folder, file_id + "_transform_advance.json")
 
 
-def _ref_position(ref):
+def _ref_member_position(ref):
     # World matrices use internal centimeters, not the scene display unit.
-    if "." not in ref:
-        return cmds.xform(ref, q=True, ws=True, m=True)[12:15]
-    components = cmds.ls(ref, l=True, fl=True) or []
+    owner, separator, component = ref.partition(".")
+    nodes = cmds.ls(owner, l=True) or []
+    if len(nodes) != 1:
+        raise ValueError("Transform Backup Advance: missing or ambiguous Ref: " + ref)
+    if not separator:
+        return cmds.xform(nodes[0], q=True, ws=True, m=True)[12:15]
+    components = cmds.ls(nodes[0] + "." + component, l=True, fl=True) or []
     points = []
     for component in components:
         if ".e[" in component or ".f[" in component:
@@ -86,13 +100,48 @@ def _ref_position(ref):
     # pointPosition returns the current UI linear unit. Convert to cm.
     positions = [[om.MDistance.uiToInternal(value) for value in cmds.pointPosition(point, w=True)]
                  for point in dict.fromkeys(points)]
+    if not positions:
+        raise ValueError("Transform Backup Advance: no points found for Ref: " + ref)
     return [sum(position[i] for position in positions) / len(positions) for i in range(3)]
 
 
+def _ref_position(ref):
+    # Every selected reference contributes one world position; a component
+    # range first contributes its own center. Never use a bounding box center.
+    names = _ref_names(ref)
+    if not names:
+        return None
+    positions = [_ref_member_position(name) for name in names]
+    return [sum(position[i] for position in positions) / len(positions) for i in range(3)]
+
+
+def _restore_reference(record):
+    """Use the whole primary group, or the whole backup group, never a subset."""
+    primary = _ref_text(record.get("ref", ""))
+    fallback = _ref_text(record.get("ref_backup", ""))
+    if not primary and not fallback:
+        return "", None
+    errors = []
+    for label, refs in (("Ref", primary), ("Ref Backup", fallback)):
+        if not refs:
+            continue
+        try:
+            position = _ref_position(refs)
+        except (RuntimeError, ValueError, TypeError) as error:
+            errors.append("{}: {}".format(label, error))
+            continue
+        if label == "Ref Backup":
+            print("[Transform Backup Advance] Ref fallback: {} -> {}".format(
+                primary.replace("\n", ", ") or "(empty)", refs.replace("\n", ", ")))
+        return refs, position
+    raise ValueError("Transform Backup Advance: no complete reference group. " +
+                     " | ".join(errors))
+
+
 def _backup(record):
-    ref = record.get("ref", "").strip()
+    ref = _ref_text(record.get("ref", ""))
     offset = bool(record.get("offset", True))
-    ref_position = _ref_position(ref) if ref else None
+    ref_position = _ref_position(ref)
     saved = {}
     for obj in _objects(record):
         matrix = cmds.xform(obj, q=True, ws=True, m=True)
@@ -132,21 +181,12 @@ def _target_pairs(record, source, saved):
 
 
 def _restore(record, pairs):
-    ref = record["ref"].strip()
-    fallback = record["ref_backup"].strip()
     offset = bool(record.get("offset", True))
-    # Evaluate the current reference after earlier items have been restored.
-    if not ref or not cmds.objExists(ref):
-        if fallback and cmds.objExists(fallback):
-            print("[Transform Backup Advance] Ref fallback: {} -> {}".format(ref or "(empty)", fallback))
-            ref = fallback
-        elif ref or fallback:
-            raise ValueError("Transform Backup Advance: cannot find Ref {} or Ref Backup {}."
-                             .format(ref or "(empty)", fallback or "(empty)"))
-    ref_position = _ref_position(ref) if ref else None
+    # Evaluate the current midpoint after earlier items have been restored.
+    ref, ref_position = _restore_reference(record)
     if ref_position is not None:
-        print("[Transform Backup Advance] Ref: {} | World Position (cm): {} | Offset: {}".format(
-            ref, ref_position, offset))
+        print("[Transform Backup Advance] Ref: {} | World Center (cm): {} | Offset: {}".format(
+            ref.replace("\n", ", "), ref_position, offset))
     # Restore parents before children; do not change the hierarchy.
     targets = sorted(pairs,
                      key=lambda item: item[0].count("|"))
@@ -208,7 +248,9 @@ def Run(data, *args):
 def ExportPython(data, *args, operation="export"):
     path = _data_path(data)
     records = [_normalize(row) for row in NLTA_General.readJsonFile(path) or []]
-    helpers = (_normalize, _import_source, _objects, _record_key, _legacy_backup_path, _ref_position, _backup, _target_pairs, _restore, BuildBackupTransformAdvance)
+    helpers = (_ref_names, _ref_text, _normalize, _import_source, _objects,
+               _record_key, _legacy_backup_path, _ref_member_position, _ref_position,
+               _restore_reference, _backup, _target_pairs, _restore, BuildBackupTransformAdvance)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in helpers)
     source = "\n".join("    " + line if line else "" for line in source.splitlines())
     script = (
@@ -238,8 +280,8 @@ def OpenExportFolder(data, *args):
 def _row_data(row):
     return {"objects": cmds.scrollField(row["objects"], q=True, text=True),
             "objs_backup": cmds.scrollField(row["objs_backup"], q=True, text=True),
-            "ref": cmds.textField(row["ref"], q=True, text=True).strip(),
-            "ref_backup": cmds.textField(row["ref_backup"], q=True, text=True).strip(),
+            "ref": _ref_text(cmds.scrollField(row["ref"], q=True, text=True)),
+            "ref_backup": _ref_text(cmds.scrollField(row["ref_backup"], q=True, text=True)),
             "offset": cmds.checkBox(row["offset"], q=True, v=True)}
 
 
@@ -257,20 +299,18 @@ def _apply_all(data, operation, *args):
     return count
 
 
-def _pick_ref(field, *args):
+def _pick_ref(field, append=False, *args):
     selected = cmds.ls(sl=True, l=True) or []
-    if len(selected) != 1:
-        cmds.warning("Select one transform, joint or component (a component range is also supported) for Ref.")
+    if not selected:
+        cmds.warning("Select one or more transforms, joints or components for Ref.")
         return
-    ref = selected[0]
     try:
-        position = _ref_position(ref)
-        if len(position) != 3:
-            raise ValueError("Expected a world position.")
-    except (RuntimeError, TypeError, ValueError, ZeroDivisionError):
-        cmds.warning("Ref must be a transform, joint or a supported point, edge or face.")
+        _ref_position(selected)
+    except (RuntimeError, TypeError, ValueError) as error:
+        cmds.warning("Ref selection is invalid: " + str(error))
         return
-    cmds.textField(field, e=True, text=ref)
+    names = _ref_names(cmds.scrollField(field, q=True, text=True)) if append else []
+    cmds.scrollField(field, e=True, text=_ref_text(names + selected))
 
 
 def Add(listUI, data, *args):
@@ -288,19 +328,19 @@ def Add(listUI, data, *args):
         cmds.button(label="->", c=partial(NLTA_UI.PickObject, row[key]), parent=picks)
         cmds.button(label="+", c=partial(NLTA_UI.PickObjectAdd, row[key]), parent=picks)
 
-    line = cmds.rowColumnLayout(nc=3, cw=[(1, 85), (2, 252), (3, 32)], parent=item)
-    cmds.text(label="Ref", parent=line)
-    row["ref"] = cmds.textField(text=data["ref"],
-                                ann="Export reference / current Import reference. Transform or component.", parent=line)
-    cmds.button(label="->", c=partial(_pick_ref, row["ref"]), parent=line)
+    for key, label, tip in (
+            ("ref", "Ref", "One reference per line. Use the mean world position of all references."),
+            ("ref_backup", "Ref Backup", "Import only: use the center of this complete group if any primary Ref is missing.")):
+        line = cmds.rowColumnLayout(nc=3, cw=[(1, 85), (2, 252), (3, 32)], parent=item)
+        cmds.text(label=label, parent=line)
+        row[key] = cmds.scrollField(wordWrap=True, h=52, text=data[key], ann=tip, parent=line)
+        picks = cmds.columnLayout(adj=True, parent=line)
+        cmds.button(label="->", c=partial(_pick_ref, row[key], False), parent=picks)
+        cmds.button(label="+", c=partial(_pick_ref, row[key], True), parent=picks)
 
-    line = cmds.rowColumnLayout(nc=5, cw=[(1, 85), (2, 157), (3, 28), (4, 70), (5, 29)], parent=item)
-    cmds.text(label="Ref Backup", parent=line)
-    row["ref_backup"] = cmds.textField(text=data["ref_backup"],
-                                       ann="Import only: use this reference when Ref is missing or blank.", parent=line)
-    cmds.button(label="->", c=partial(_pick_ref, row["ref_backup"]), parent=line)
+    line = cmds.rowColumnLayout(nc=2, cw=[(1, 337), (2, 32)], parent=item)
     row["offset"] = cmds.checkBox(label="Offset", v=bool(data.get("offset", True)),
-                                  ann="Keep the world position difference from Ref.", parent=line)
+                                  ann="Keep the world position difference from the reference group center.", parent=line)
 
     def remove(*unused):
         ITEMS["order"].remove(item)
