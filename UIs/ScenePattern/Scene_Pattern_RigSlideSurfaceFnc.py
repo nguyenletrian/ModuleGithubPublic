@@ -310,15 +310,34 @@ def _same_follicles(before, after):
     return True
 
 
-def NormalizeUV(data, *unused):
-    # Module-only preparation; never exported.
-    config = _collect()
-    arguments = _slide_surface_arguments(config)
-    surfaces = list(dict.fromkeys(arguments["surface_names"].values()))
+def _selected_surfaces():
+    surfaces = []
+    for node in cmds.ls(selection=True, objectsOnly=True, long=True) or []:
+        node_type = cmds.nodeType(node)
+        if node_type == "nurbsSurface":
+            if not cmds.getAttr(node + ".intermediateObject"):
+                surfaces.append(node)
+        elif node_type == "transform":
+            surfaces.extend(cmds.listRelatives(
+                node, s=True, ni=True, type="nurbsSurface", fullPath=True) or [])
+    return list(dict.fromkeys(surfaces))
+
+
+def NormalizeUV(*unused):
+    # Manual button: only the currently selected NURBS surfaces.
+    surfaces = _selected_surfaces()
+    if not surfaces:
+        cmds.warning("Slide Surface: select one or more NURBS surfaces to normalize.")
+        return
+    _normalize_surfaces(surfaces)
+
+
+def _normalize_surfaces(surfaces):
+    # Shared module-only preparation; never exported.
     pending = {}
     for surface in surfaces:
         shape = _customer_shape(surface)
-        if _uv_normalized(shape):
+        if shape in pending or _uv_normalized(shape):
             continue
         pending[shape] = (surface, _surface_signature(shape), _follicle_signature(shape))
     if pending and not cmds.undoInfo(q=True, state=True):
@@ -344,7 +363,6 @@ def NormalizeUV(data, *unused):
             raise
         else:
             cmds.undoInfo(closeChunk=True)
-    Save(data)
     print("Slide Surface: UV 0-1 ready ({} surface(s) normalized).".format(len(pending)))
 
 
@@ -353,7 +371,7 @@ def buildScript(config):
     # Prepare and inspect in the module; the export keeps customer functions.
     for surface in arguments["surface_names"].values():
         if not _uv_normalized(_customer_shape(surface)):
-            raise ValueError("Slide Surface: click Normalize UV before Run / Export: " + surface)
+            raise ValueError("Slide Surface: select and normalize this surface before Export: " + surface)
     axes = _forward_axes(arguments)
     axis_source = str(next(iter(axes.values()))) if len(set(axes.values())) == 1 else _literal(axes) + "[root]"
     main = inspect.getsource(_gragas_main).rstrip().replace("def _gragas_main():", "def main():", 1)
@@ -374,7 +392,10 @@ def buildScript(config):
 
 
 def Run(data, *unused):
-    script = buildScript(_read_saved(data))
+    config = _read_saved(data)
+    arguments = _slide_surface_arguments(config)
+    _normalize_surfaces(arguments["surface_names"].values())
+    script = buildScript(config)
     exec(compile(script, "RigSlideSurfaceFnc", "exec"), {"__name__": "__main__"})
 
 
@@ -420,7 +441,7 @@ def Form(data, *unused):
         col, "Driver Group", saved.get("driverGroup", "Hair_Driver_Group"))
     cmds.text(parent=col, label="Requires existing: NURBS Surface, root joint chains,", align="left")
     cmds.text(parent=col, label="*_curve and Slide Surface *_FK / *_FK_Pos / *_FK_Target nodes.", align="left")
-    cmds.button(parent=col, label="Normalize UV", command=partial(NormalizeUV, data))
+    cmds.button(parent=col, label="Normalize UV", command=NormalizeUV)
     listUI = cmds.columnLayout(parent=STATE["list"], adjustableColumn=True)
     cmds.button(parent=buttons, label="Add", command=lambda *_: Add(listUI))
     cmds.button(parent=buttons, label="Import JSON", command=partial(ImportJson, data, listUI))
