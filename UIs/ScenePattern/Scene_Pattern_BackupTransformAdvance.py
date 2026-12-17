@@ -317,26 +317,21 @@ def Add(listUI, data, *args):
     data = _normalize(data)
     row = {}
     item = cmds.columnLayout(adj=True, parent=listUI, bgc=(0.15, 0.15, 0.15))
-    for key, label in (("objects", "Objects"), ("objs_backup", "Objs Backup")):
-        line = cmds.rowColumnLayout(nc=3, cw=[(1, 85), (2, 252), (3, 32)], parent=item)
-        cmds.text(label=label, parent=line)
-        row[key] = cmds.scrollField(wordWrap=True, h=52, text=data.get(key, ""), parent=line)
-        if key == "objs_backup":
-            cmds.scrollField(row[key], e=True,
-                             ann="Import only: fallback names in Objects order, used when the primary object is missing.")
-        picks = cmds.columnLayout(adj=True, parent=line)
-        cmds.button(label="->", c=partial(NLTA_UI.PickObject, row[key]), parent=picks)
-        cmds.button(label="+", c=partial(NLTA_UI.PickObjectAdd, row[key]), parent=picks)
-
     for key, label, tip in (
+            ("objects", "Objects", ""),
             ("ref", "Ref", "One reference per line. Use the mean world position of all references."),
+            ("objs_backup", "Objs Backup", "Import only: fallback names in Objects order, used when the primary object is missing."),
             ("ref_backup", "Ref Backup", "Import only: use the center of this complete group if any primary Ref is missing.")):
         line = cmds.rowColumnLayout(nc=3, cw=[(1, 85), (2, 252), (3, 32)], parent=item)
         cmds.text(label=label, parent=line)
-        row[key] = cmds.scrollField(wordWrap=True, h=52, text=data[key], ann=tip, parent=line)
+        row[key] = cmds.scrollField(wordWrap=True, h=52, text=data.get(key, ""), ann=tip, parent=line)
         picks = cmds.columnLayout(adj=True, parent=line)
-        cmds.button(label="->", c=partial(_pick_ref, row[key], False), parent=picks)
-        cmds.button(label="+", c=partial(_pick_ref, row[key], True), parent=picks)
+        if key in ("ref", "ref_backup"):
+            cmds.button(label="->", c=partial(_pick_ref, row[key], False), parent=picks)
+            cmds.button(label="+", c=partial(_pick_ref, row[key], True), parent=picks)
+        else:
+            cmds.button(label="->", c=partial(NLTA_UI.PickObject, row[key]), parent=picks)
+            cmds.button(label="+", c=partial(NLTA_UI.PickObjectAdd, row[key]), parent=picks)
 
     line = cmds.rowColumnLayout(nc=2, cw=[(1, 337), (2, 32)], parent=item)
     row["offset"] = cmds.checkBox(label="Offset", v=bool(data.get("offset", True)),
