@@ -74,6 +74,33 @@ def _RefreshPopupTarget(*args):
     LoadHierarchy()
 
 
+def _LoadResearchHelper():
+    path = HelperSourcePath()
+    spec = importlib.util.spec_from_file_location("_NLTA_ResearchScopeHelper", str(path))
+    helper = importlib.util.module_from_spec(spec)
+    exec(compile(path.read_bytes(), str(path), "exec"), helper.__dict__)
+    return helper
+
+
+def _WorkspaceEntries(inspector):
+    """List existing Maya workspace controls, including inactive dock tabs."""
+    helper = _LoadResearchHelper()
+    entries = []
+    for name in dict.fromkeys(cmds.lsUI(workspaceControls=True) or []):
+        try:
+            if not cmds.workspaceControl(name, exists=True):
+                continue
+            root = helper.workspace_control_widget(name)
+            if root is not None and (_IsResearchWindow(root) or
+                    root is inspector or (inspector is not None and root.isAncestorOf(inspector))):
+                continue
+            label = cmds.workspaceControl(name, query=True, label=True) or name
+            entries.append((label, helper.WORKSPACE_PREFIX + name))
+        except (RuntimeError, ReferenceError, TypeError, ValueError):
+            continue
+    return sorted(entries, key=lambda entry: (entry[0].casefold(), entry[1]))
+
+
 def ReloadWindows(*args):
     if UI.get("popupTarget") is not None:
         return _RefreshPopupTarget()
@@ -92,7 +119,7 @@ def ReloadWindows(*args):
 
     try:
         combo.clear()
-        combo.addItem("Select Window", None)
+        combo.addItem("Select Window / Dock", None)
 
         windows = sorted(
             app.topLevelWidgets(),
@@ -116,15 +143,23 @@ def ReloadWindows(*args):
 
             except RuntimeError:
                 continue
+        try:
+            for label, scope in _WorkspaceEntries(inspector):
+                combo.addItem("[Dock] " + label, scope)
+        except (RuntimeError, ImportError, OSError, AttributeError, TypeError) as error:
+            cmds.warning("Research: cannot list workspace controls: {}".format(error))
     finally:
         combo.blockSignals(False)
 
+    UI["scopeRoot"] = None
+    UI["scopeTitle"] = ""
+    UI["scopeGeneration"] = UI.get("scopeGeneration", 0) + 1
     UI["tree"].clear()
     ClearDetail()
     UI["sourceResults"].clear()
     UI["sourceMatches"] = []
     UI["originalModule"] = ""
-    print("Loaded {} windows".format(combo.count() - 1))
+    print("Loaded {} windows / dock panels".format(combo.count() - 1))
 
 
 def GetUIDisplay(widget):
@@ -464,15 +499,47 @@ def ClearDetail():
 
 def LoadHierarchy(*args):
     tree = UI["tree"]
+    UI["scopeRoot"] = None
+    UI["scopeTitle"] = ""
+    generation = UI["scopeGeneration"] = UI.get("scopeGeneration", 0) + 1
     tree.clear()
     ClearDetail()
     UI["sourceResults"].clear()
     UI["sourceMatches"] = []
     UI["originalModule"] = ""
 
-    window = UI["window"].currentData()
-    if window is None:
+    target = UI["window"].currentData()
+    if target is None:
         return
+    if isinstance(target, str) and target.startswith("workspaceControl:"):
+        try:
+            helper = _LoadResearchHelper()
+            name = target[len(helper.WORKSPACE_PREFIX):]
+            helper.workspace_control_widget(name, activate=True)
+            # Let Maya finish deferred UI creation after restoring the tab.
+            state = UI
+            QtCore.QTimer.singleShot(0, lambda: _WithResearchUI(
+                state, _LoadWorkspaceHierarchy, target, generation))
+        except (RuntimeError, ReferenceError, TypeError, ValueError, OSError, ImportError) as error:
+            cmds.warning("Research: cannot open dock: {}".format(error))
+        return
+    _PopulateHierarchy(target, target.windowTitle())
+
+
+def _LoadWorkspaceHierarchy(scope, generation):
+    try:
+        if UI.get("scopeGeneration") != generation or UI["window"].currentData() != scope:
+            return
+        root = _LoadResearchHelper().window_scope(scope)
+        _PopulateHierarchy(root, scope)
+    except (RuntimeError, ReferenceError, TypeError, ValueError, OSError, ImportError) as error:
+        cmds.warning("Research: cannot load dock: {}".format(error))
+
+
+def _PopulateHierarchy(window, scope):
+    tree = UI["tree"]
+    UI["scopeRoot"] = window
+    UI["scopeTitle"] = scope
 
     def AddWidget(widget, parentItem=None):
         try:
@@ -635,7 +702,7 @@ def InspectUI(*args):
         UI["originalModule"] = moduleName
         values = {
             "showText": extra["text"] if extra else str(GetUIDisplay(widget)),
-            "windowName": window.windowTitle() if window else "",
+            "windowName": UI.get("scopeTitle") or (window.windowTitle() if window else ""),
             "module": moduleName,
             "moduleFile": moduleFile,
             "rootPath": GetRootPath(moduleFile)
@@ -1110,16 +1177,16 @@ def UniqueTargetName(widget):
     name = widget.objectName()
     if not name:
         return ""
-    window = widget.window()
+    window = UI.get("scopeRoot") or widget.window()
     kind = WidgetKind(widget)
     if isinstance(widget, QtWidgets.QTabBar):
         matching = [w for w in window.findChildren(QtWidgets.QTabBar)
-                    if w.window() == window and w.objectName() == name]
+                    if w.window() == window.window() and w.objectName() == name]
         if window is widget:
             matching.append(window)
     else:
         matching = [w for w in [window] + window.findChildren(QtWidgets.QWidget)
-                    if w.window() == window and w.objectName() == name and WidgetKind(w) == kind]
+                    if w.window() == window.window() and w.objectName() == name and WidgetKind(w) == kind]
     return name if len(matching) == 1 else ""
 
 
@@ -1146,7 +1213,7 @@ def StableGeneratorAnchor(widget, previous):
             continue
         seen.add(key)
         try:
-            found = helper.locate(widget.window().windowTitle(), WidgetKind(widget),
+            found = helper.locate(UI.get("scopeTitle") or widget.window().windowTitle(), WidgetKind(widget),
                                   previous_type=anchor_type, previous_show=anchor_show)
             if found == widget:
                 return key
@@ -1274,6 +1341,7 @@ def InstallScriptHelper(script_path):
                 "3c52ffbb34953fc31a7cd5112140c5deca720c07",  # Browse File
                 "7ca8a4e3e120230bfff71aa18c125c06849fa355",  # Object Name
                 "472dfdcc954b8e131c0b4aa41010ab1f38113345",  # Confirm Dialog
+                "507aff333ce77ce31649a73cd54a2a5b86ea0f06",  # Pre-workspace-control helper
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -1358,15 +1426,18 @@ def _research_resolve(params):
     if app is None:
         raise RuntimeError('Double Click: QApplication not running')
     title = params.get('window_title', '')
-    windows = [w for w in app.topLevelWidgets()
-               if w.isVisible() and _research_window_match(w.windowTitle(), title)]
-    if not windows:
-        titles = [w.windowTitle() for w in app.topLevelWidgets() if w.isVisible()]
-        raise RuntimeError('Double Click: Window not found: {!r}. Visible windows: {!r}'.format(
-            title, titles[:10]))
-    if len(windows) != 1:
-        raise RuntimeError('Double Click: {} matching windows; refine Window title'.format(len(windows)))
-    root = windows[0]
+    if title.startswith('workspaceControl:'):
+        root = ResearchUIHelper.window_scope(title)
+    else:
+        windows = [w for w in app.topLevelWidgets()
+                   if w.isVisible() and _research_window_match(w.windowTitle(), title)]
+        if not windows:
+            titles = [w.windowTitle() for w in app.topLevelWidgets() if w.isVisible()]
+            raise RuntimeError('Double Click: Window not found: {!r}. Visible windows: {!r}'.format(
+                title, titles[:10]))
+        if len(windows) != 1:
+            raise RuntimeError('Double Click: {} matching windows; refine Window title'.format(len(windows)))
+        root = windows[0]
     target_type = params.get('target_type') or 'QWidget'
     parent_type = params.get('previous_type') or 'QLabel'
     target_cls = getattr(QtWidgets, target_type, None)
@@ -1381,7 +1452,8 @@ def _research_resolve(params):
             return False
         return not desired or _research_norm(_research_display(widget)) == desired
 
-    all_widgets = [root] + root.findChildren(QtWidgets.QWidget)
+    all_widgets = [root] + [w for w in root.findChildren(QtWidgets.QWidget)
+                            if w.window() == root.window()]
     targets = [w for w in all_widgets if acceptable(w, target_cls, target_text)]
     if not targets:
         raise RuntimeError('Double Click: No visible {} with Show={!r}'.format(
@@ -1993,7 +2065,7 @@ def _BuildResearchWidget():
 
     windowRow = QtWidgets.QHBoxLayout()
     UI["window"] = QtWidgets.QComboBox()
-    UI["window"].addItem("Select Window", None)
+    UI["window"].addItem("Select Window / Dock", None)
     UI["reload"] = QtWidgets.QPushButton("Reload")
     UI["reload"].setFixedWidth(60)
     windowRow.addWidget(UI["window"], 1)

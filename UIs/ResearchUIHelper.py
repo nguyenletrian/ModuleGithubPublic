@@ -1,5 +1,5 @@
 """Reusable Qt UI lookup/actions for NLTA Research generated scripts.
-No Maya dependency. No automatic action on import.
+Maya is only required for workspace-control lookup. No automatic action on import.
 """
 import os
 import time
@@ -101,22 +101,63 @@ def matches_show(widget, desired):
     return widget_show(widget) == desired
 
 
-def locate(window_title, target_type, target_show="", previous_type="", previous_show="",
-           target_name="", optional=False):
-    """Return None only for a missing window or widget when optional=True."""
+WORKSPACE_PREFIX = "workspaceControl:"
 
+
+def workspace_control_widget(name, activate=False):
+    """Resolve a Maya dock by control name without opening it by default."""
+    import maya.cmds as cmds
+    import maya.OpenMayaUI as omui
+    try:
+        from shiboken6 import wrapInstance
+    except ImportError:
+        from shiboken2 import wrapInstance
+    if not cmds.workspaceControl(name, exists=True):
+        return None
+    if activate:
+        cmds.workspaceControl(name, edit=True, restore=True)
+    pointer = omui.MQtUtil.findControl(name)
+    if not pointer:
+        pointer = omui.MQtUtil.findLayout(name)
+    return wrapInstance(int(pointer), QtWidgets.QWidget) if pointer else None
+
+
+def window_scope(window_title, optional=False):
+    """Resolve a normal window or an explicit workspaceControl:NAME scope."""
+    if window_title.startswith(WORKSPACE_PREFIX):
+        try:
+            root = workspace_control_widget(window_title[len(WORKSPACE_PREFIX):])
+        except ImportError:
+            root = None
+        if root is None and not optional:
+            raise RuntimeError("Workspace control not loaded: {!r}".format(window_title))
+        return root
     app = QtWidgets.QApplication.instance()
-    if app is None: raise RuntimeError("Qt application is not running")
+    if app is None:
+        raise RuntimeError("Qt application is not running")
     windows = [w for w in app.topLevelWidgets()
                if w.isVisible() and w.windowTitle() == window_title]
     if not windows and optional:
         return None
     if len(windows) != 1:
         raise RuntimeError("Expected one window {!r}, found {}".format(window_title, len(windows)))
-    # Child tool windows (including Research Popup Inspector) have their own
-    # window scope. Never match their widgets as part of the target dialog.
-    widgets = [windows[0]] + [w for w in windows[0].findChildren(QtWidgets.QWidget)
-                              if w.window() == windows[0]]
+    return windows[0]
+
+
+def scope_widgets(root):
+    # A dock is a child of Maya's main window, not its own top-level window.
+    # Exclude separate dialogs, and never search sibling docks.
+    return [root] + [w for w in root.findChildren(QtWidgets.QWidget)
+                     if w.window() == root.window()]
+
+
+def locate(window_title, target_type, target_show="", previous_type="", previous_show="",
+           target_name="", optional=False):
+    """Return None only for a missing window or widget when optional=True."""
+    root = window_scope(window_title, optional=optional)
+    if root is None:
+        return None
+    widgets = scope_widgets(root)
     candidates = []
     for widget in widgets:
         try:
