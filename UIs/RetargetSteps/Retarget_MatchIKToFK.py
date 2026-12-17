@@ -1,4 +1,4 @@
-"""Match an IK goal and pole vector onto a three-object FK/joint chain."""
+"""Match an IK control and pole vector to a three-object FK/joint pose."""
 import itertools
 import math
 import re
@@ -6,16 +6,15 @@ import maya.cmds as cmds
 import maya.api.OpenMaya as om
 import NLTA_RetargetV2 as rt
 
-LABEL = "Match IK to FK"
+LABEL = "Match FK to IK"
 ROLES = ("Rig", "Anim", "REF")
-_KEYS = ("ik", "pole", "start", "middle", "end")
+_KEYS = ("start", "middle", "end", "ik", "pole")
 _EPS = 1e-8
-_TOL = 1e-5
 
 
 def DefaultSetting():
     return dict(source_role="Rig", target_role="Rig", mirror=False,
-                **{key: "" for key in _KEYS})
+                direction="fk_to_ik", **{key: "" for key in _KEYS})
 
 
 def NormalizeSettings(settings):
@@ -32,12 +31,12 @@ def NormalizeSettings(settings):
 
 def Fields():
     return [("Namespace", "source_role", "choice", ROLES),
-            ("IK Control", "ik", "ik_chain_pick"),
-            ("Pole Vector", "pole", "ik_chain_pick"),
-            ("Namespace", "target_role", "choice", ROLES),
             ("Start", "start", "ik_chain_pick"),
             ("Middle", "middle", "ik_chain_pick"),
             ("End", "end", "ik_chain_pick"),
+            ("Namespace", "target_role", "choice", ROLES),
+            ("IK Control", "ik", "ik_chain_pick"),
+            ("Pole Vector", "pole", "ik_chain_pick"),
             ("Mirror", "mirror", "bool")]
 
 
@@ -110,18 +109,6 @@ def _project(vector, normal):
     return vector - normal * (vector * normal)
 
 
-def _plane_normal(points, axes):
-    offsets = [p - points[0] for p in points[1:]]
-    crosses = [a ^ b for i, a in enumerate(offsets) for b in offsets[i + 1:]]
-    normal = max(crosses, key=lambda v: v.length()) if crosses else om.MVector()
-    if normal.length() > _EPS:
-        return normal.normal(), True
-    axis = max(offsets, key=lambda v: v.length()).normal()
-    normal = max((_project(om.MVector(*v), axis) for v in axes),
-                 key=lambda v: v.length())
-    return normal.normal(), False
-
-
 def _mirror_name(name):
     """Swap explicit side tokens without changing unrelated letters."""
     swaps = {"L": "R", "R": "L", "l": "r", "r": "l",
@@ -141,104 +128,48 @@ def _mirror_name(name):
     return name
 
 
-def _solve_two(root, goal, pole, initial):
-    """Solve two fixed-length segments in the plane defined by Goal and PV."""
-    a, b = [(q - p).length() for p, q in zip(initial, initial[1:])]
-    if min(a, b) <= _EPS:
-        raise ValueError(LABEL + ": coincident Affect objects.")
-    delta = goal - root
-    distance = delta.length()
-    axis = _unit(delta, _unit(initial[-1] - root, initial[1] - root))
-    bend = _project(pole - root, axis)
+def _pole_position(start, middle, end, current, fallback_axes):
+    """Project the elbow/knee off the chord; preserve the existing PV distance."""
+    upper, lower = (middle-start).length(), (end-middle).length()
+    if min(upper, lower) <= _EPS:
+        raise ValueError(LABEL + ": coincident consecutive Source objects.")
+    chord = end-start
+    # An exactly folded chain has no unique root-to-end axis.
+    axis = _unit(chord, middle-start)
+    bend = _project(middle-start, axis)
     if bend.length() <= _EPS:
-        raise ValueError(LABEL + ": Pole Vector lies on the IK axis.")
-    side = bend.normal()
-    normal = (axis ^ side).normal()
-    reach = max(abs(a - b), min(a + b, distance))
-    if reach <= _EPS:
-        mid = root + side * a
-    else:
-        along = (a*a - b*b + reach*reach) / (2.0 * reach)
-        height = math.sqrt(max(0.0, a*a - along*along))
-        mid = root + axis * along + side * height
-    return [root, mid, root + axis * reach], normal, (a, b)
+        bend = _project(current-middle, axis)
+    if bend.length() <= _EPS:
+        bend = max((_project(v, axis) for v in fallback_axes),
+                   key=lambda v: v.length())
+    distance = (current-middle).length()
+    if distance <= _EPS:
+        distance = (upper+lower)*0.5
+    return middle+bend.normal()*distance
 
 
-def _validate(ik, pole, chain):
-    nodes = [ik, pole] + list(chain)
+def _validate(chain, ik, pole):
+    nodes = list(chain)+[ik,pole]
     if len(set(nodes)) != 5:
         raise ValueError(LABEL + ": choose five distinct objects.")
     for node in nodes:
         if cmds.nodeType(node) not in ("joint", "transform"):
             raise ValueError(LABEL + ": expected a joint or transform: " + node)
-    for index, node in enumerate(chain):
-        if index and not node.startswith(chain[index - 1] + "|"):
-            raise ValueError(LABEL + ": Affect must follow one hierarchy, Start to End.")
-        if any(source.startswith(node + "|") for source in (ik, pole)):
-            raise ValueError(LABEL + ": IK/Pole cannot be descendants of Affect.")
-        for axis in "XYZ":
-            if not cmds.getAttr(node + ".rotate" + axis, settable=True):
-                raise ValueError(LABEL + ": rotation is not settable: " + node)
+    for node, channels in ((ik, ("translate", "rotate")), (pole, ("translate",))):
+        for channel in channels:
+            for axis in "XYZ":
+                if not cmds.getAttr(node+"."+channel+axis, settable=True):
+                    raise ValueError(LABEL + ": channel not settable: "+node+"."+channel+axis)
 
 
-def _frame(direction, normal):
-    x = direction.normal()
-    z = _project(normal, x).normal()
-    y = (z ^ x).normal()
-    return om.MMatrix([*x, 0.0, *y, 0.0, *z, 0.0, 0, 0, 0, 1])
-
-
-def _plan(ik, pole, chain):
-    _validate(ik, pole, chain)
-    initial = [_position(node) for node in chain]
-    goal, pv = _position(ik), _position(pole)
-    solved, normal, lengths = _solve_two(initial[0], goal, pv, initial)
-    original = [_world_axes(node) for node in chain]
-    old_normal, defined = _plane_normal(initial, original[0])
-    # Preserve each control's own local aim/twist convention while rotating
-    # the original chain plane onto the pole-defined plane.
-    bases = []
-    for i in range(2):
-        before = initial[i+1] - initial[i]
-        after = solved[i+1] - solved[i]
-        delta = _frame(before, old_normal).inverse() * _frame(after, normal)
-        bases.append([tuple(om.MVector(*v) * delta) for v in original[i]])
-    bases.append(_axis_mapping(_world_axes(ik), original[-1])[2])
-    return dict(ik=ik, pole=pole, chain=chain, goal=goal, solved=solved,
-                lengths=lengths, normal=normal, bases=bases)
-
-
-def _apply(plan):
-    chain, solved, bases = plan["chain"], plan["solved"], plan["bases"]
-    tolerance = max(_TOL, sum(plan["lengths"]) * 1e-7)
-    for i, node in enumerate(chain):
-        _set_rotation(node, _quaternion(bases[i]))
-        if i == 2:
-            break
-        child = chain[i+1]
-        for _ in range(6):
-            actual = _position(child) - _position(node)
-            desired = solved[i+1] - _position(node)
-            if min(actual.length(), desired.length()) <= _EPS:
-                break
-            actual, desired = actual.normal(), desired.normal()
-            if (actual - desired).length() <= _EPS:
-                break
-            swing = actual.rotateTo(desired)
-            basis = [tuple(om.MVector(*v).rotateBy(swing)) for v in _world_axes(node)]
-            _set_rotation(node, _quaternion(basis))
-    final = [_position(node) for node in chain]
-    length_error = max(abs((q-p).length()-length)
-                       for p,q,length in zip(final, final[1:], plan["lengths"]))
-    apply_error = max((p-q).length() for p,q in zip(final, solved))
-    if max(length_error, apply_error) > tolerance:
-        raise RuntimeError(LABEL + ": cannot match with rotation only (length {:.6g}, position {:.6g}).".format(length_error, apply_error))
-    error = (final[-1] - plan["goal"]).length()
-    if error > tolerance:
-        cmds.warning(LABEL + ": IK goal outside reach; residual {:.6g}.".format(error))
-    return {"matched": 3, "end_distance": error, "max_length_error": length_error,
-            "max_apply_error": apply_error, "rotation_only": True,
-            "ik": plan["ik"], "pole": plan["pole"], "affect": list(chain)}
+def _plan(chain, ik, pole):
+    _validate(chain, ik, pole)
+    start, middle, end = [_position(node) for node in chain]
+    axes = _world_axes(chain[0])
+    position = _pole_position(start, middle, end, _position(pole),
+                              [om.MVector(*v) for v in axes])
+    rotation = _quaternion(_axis_mapping(_world_axes(chain[-1]), _world_axes(ik))[2])
+    return dict(chain=chain, ik=ik, pole=pole, goal=end, pv=position, rotation=rotation)
 
 
 def Run(settings, context):
@@ -246,41 +177,67 @@ def Run(settings, context):
     if not any(data[key] for key in _KEYS):
         return {"matched": 0}
     if not all(data[key] for key in _KEYS):
-        raise ValueError(LABEL + ": Pick IK Control, Pole Vector, Start, Middle and End.")
+        raise ValueError(LABEL + ": Pick Start, Middle, End, IK Control and Pole Vector.")
     source_ns = _namespace(data["source_role"], context)
     target_ns = _namespace(data["target_role"], context)
     def resolve(names):
-        return [rt.resolve(source_ns if i < 2 else target_ns, name)
+        return [rt.resolve(source_ns if i < 3 else target_ns, name)
                 for i, name in enumerate(names)]
     nodes = resolve([data[key] for key in _KEYS])
     chains = [nodes]
     if data["mirror"]:
         names = [rt.leaf(node) for node in nodes]
         opposite = [_mirror_name(name) for name in names]
-        if any(a == b for a, b in zip(names, opposite)):
+        if any(a == b for a,b in zip(names, opposite)):
             raise ValueError(LABEL + ": Mirror needs a side name on all five objects.")
         chains.append(resolve(opposite))
-    used = set()
+
     plans = []
-    for ik, pole, *chain in chains:
-        if used.intersection(chain):
-            raise ValueError(LABEL + ": mirrored Affect overlaps original.")
-        used.update(chain)
-        plans.append(_plan(ik, pole, chain))
-    # Capture both sides before writing; restore every Affect on failure.
-    saved = {node: cmds.getAttr(node + ".rotate")[0] for node in used}
+    used = set()
+    sources = {node for nodes in chains for node in nodes[:3]}
+    for nodes in chains:
+        chain, ik, pole = nodes[:3], nodes[3], nodes[4]
+        if used.intersection((ik,pole)) or sources.intersection((ik,pole)):
+            raise ValueError(LABEL + ": repeated or overlapping Affect objects.")
+        used.update((ik,pole))
+        plans.append(_plan(chain, ik, pole))
+
+    # Snapshot the source pose for both sides before moving any IK controls.
+    operations = []
+    saved = {}
+    for plan in plans:
+        ik, pole = plan["ik"], plan["pole"]
+        operations.extend([(ik, plan["goal"], plan["rotation"]),
+                           (pole, plan["pv"], None)])
+        for node, channels in ((ik, ("translate","rotate")), (pole, ("translate",))):
+            saved[node] = {channel: cmds.getAttr(node+"."+channel)[0] for channel in channels}
+    operations.sort(key=lambda item: item[0].count("|"))
     try:
-        results = [_apply(plan) for plan in plans]
+        for node, position, rotation in operations:
+            if rotation is not None:
+                _set_rotation(node, rotation)
+            cmds.xform(node, ws=True, translation=tuple(position))
+        results = []
+        for plan in plans:
+            end_error = (_position(plan["ik"])-plan["goal"]).length()
+            pole_error = (_position(plan["pole"])-plan["pv"]).length()
+            actual = rt._rotation(plan["ik"])
+            desired = plan["rotation"]
+            dot = abs(sum(getattr(actual,k)*getattr(desired,k) for k in "xyzw"))
+            angle = math.degrees(2*math.acos(min(1.0, dot)))
+            if max(end_error, pole_error) > 1e-4 or angle > 0.01:
+                raise RuntimeError(LABEL + ": controls did not reach requested pose.")
+            results.append(dict(matched=2, ik=plan["ik"], pole=plan["pole"],
+                                end_distance=end_error, pole_distance=pole_error,
+                                rotation_error_degrees=angle))
         if context.get("pairs") and context.get("bind"):
             context["bind"] = rt.capture_bind(context["pairs"], context["source_namespace"],
                                               context["target_namespace"])
     except Exception:
-        for plan in plans:
-            for node in plan["chain"]:
-                cmds.setAttr(node + ".rotate", *saved[node], type="double3")
+        for node, _, _ in operations:
+            for channel, value in saved[node].items():
+                cmds.setAttr(node+"."+channel, *value, type="double3")
         raise
     if len(results) == 1:
         return results[0]
-    return {"matched": sum(r["matched"] for r in results), "mirror": True,
-            "chains": results, "end_distance": max(r["end_distance"] for r in results),
-            "rotation_only": True}
+    return {"matched": sum(r["matched"] for r in results), "mirror": True, "chains": results}
