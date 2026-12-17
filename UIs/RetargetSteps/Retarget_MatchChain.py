@@ -6,7 +6,7 @@ import maya.cmds as cmds
 import maya.api.OpenMaya as om
 import NLTA_RetargetV2 as rt
 
-LABEL = "Match IK to FK"
+LABEL = "Match Like IK"
 ROLES = ("Rig", "Anim", "REF")
 MIXED_ROLE = "Mixed (legacy)"
 _EPS = 1e-8
@@ -28,7 +28,7 @@ def NormalizeSettings(settings):
               "mirror": bool(data.get("mirror", False)), "pairs": pairs}
     for key in ("from_role", "to_role"):
         if result[key] not in ROLES:
-            raise ValueError("Match IK to FK: choose a common namespace for each column.")
+            raise ValueError("Match Like IK: choose a common namespace for each column.")
         for pair in pairs:
             pair[key] = result[key]
     return result
@@ -236,7 +236,7 @@ def Run(settings, context):
         if not source and not target:
             continue
         if not source or not target:
-            raise ValueError("Match IK to FK: complete both columns or leave the row empty.")
+            raise ValueError("Match Like IK: complete both columns or leave the row empty.")
         pairs.append((rt.resolve(_namespace(data["from_role"], context), source),
                       rt.resolve(_namespace(data["to_role"], context), target)))
     if not pairs:
@@ -249,7 +249,7 @@ def Run(settings, context):
                    for (a, b), (src, dst) in zip(opposite, pairs)]
         if any(a or b for a, b in changed):
             if not all(a and b for a, b in changed):
-                raise ValueError("Match IK to FK: Mirror requires side names on every Source and Affect object.")
+                raise ValueError("Match Like IK: Mirror requires side names on every Source and Affect object.")
             from_ns = _namespace(data["from_role"], context)
             to_ns = _namespace(data["to_role"], context)
             chains.append([(rt.resolve(from_ns, a), rt.resolve(to_ns, b))
@@ -259,7 +259,7 @@ def Run(settings, context):
         _validate_chain(chain)
         targets = {dst for _, dst in chain}
         if targets & used:
-            raise ValueError("Match IK to FK: mirrored chain overlaps the original Affect objects.")
+            raise ValueError("Match Like IK: mirrored chain overlaps the original Affect objects.")
         used.update(targets)
     results = [_run_chain(chain) for chain in chains]
     if context.get("pairs") and context.get("bind"):
@@ -276,18 +276,18 @@ def Run(settings, context):
 
 def _validate_chain(pairs):
     if len(pairs) < 2:
-        raise ValueError("Match IK to FK: add at least two pairs in root-to-end order.")
+        raise ValueError("Match Like IK: add at least two pairs in root-to-end order.")
     controls, joints = zip(*pairs)
     if len(set(controls)) != len(controls) or len(set(joints)) != len(joints) or set(controls) & set(joints):
-        raise ValueError("Match IK to FK: repeated or overlapping chain objects.")
+        raise ValueError("Match Like IK: repeated or overlapping chain objects.")
     for i, joint in enumerate(joints):
         if cmds.nodeType(joint) not in ("joint", "transform"):
-            raise ValueError("Match IK to FK Affect must be a joint or FK control transform: " + joint)
+            raise ValueError("Match Like IK Affect must be a joint or FK control transform: " + joint)
         if i and not joint.startswith(joints[i - 1] + "|"):
-            raise ValueError("Match IK to FK Affect must follow one hierarchy, root to end.")
+            raise ValueError("Match Like IK Affect must follow one hierarchy, root to end.")
         for axis in "XYZ":
             if not cmds.getAttr(joint + ".rotate" + axis, settable=True):
-                raise ValueError("Match IK to FK rotation is not settable: " + joint)
+                raise ValueError("Match Like IK rotation is not settable: " + joint)
 
 
 
@@ -298,14 +298,14 @@ def _run_chain(pairs):
     initial = [_position(node) for node in joints]
     lengths = [(b - a).length() for a, b in zip(initial, initial[1:])]
     if min(lengths) <= _EPS:
-        raise ValueError("Match IK to FK: coincident consecutive Affect objects.")
+        raise ValueError("Match Like IK: coincident consecutive Affect objects.")
     original_bases = [_world_axes(joint) for joint in joints]
     control_bases = [_world_axes(control) for control in controls]
     bases = [_axis_mapping(src, dst)[2]
              for src, dst in zip(control_bases, original_bases)]
     root, goal = initial[0], positions[-1]
     if max((p - positions[0]).length() for p in positions[1:]) <= _EPS:
-        raise ValueError("Match IK to FK: control chain has no measurable direction.")
+        raise ValueError("Match Like IK: control chain has no measurable direction.")
     solved, normal, reference_normal, control_defined = _solve(
         root, goal, positions, initial, lengths, control_bases[0], original_bases[0])
     tolerance = max(_TOL, sum(lengths) * 1e-7)
@@ -336,7 +336,7 @@ def _run_chain(pairs):
         root_error = (final[0] - root).length()
         solve_error = max((p - q).length() for p, q in zip(final, solved))
         if max(plane_error, length_error, root_error, solve_error) > tolerance:
-            raise RuntimeError("Match IK to FK: cannot apply IK solution with rotation only: plane {:.8g}, length {:.8g}, root {:.8g}, solve {:.8g}".format(
+            raise RuntimeError("Match Like IK: cannot apply IK solution with rotation only: plane {:.8g}, length {:.8g}, root {:.8g}, solve {:.8g}".format(
                 plane_error, length_error, root_error, solve_error))
     except Exception:
         for joint in joints:
@@ -345,7 +345,7 @@ def _run_chain(pairs):
     error = (final[-1] - goal).length()
     plane_angle = math.degrees(math.acos(min(1.0, max(0.0, abs(normal * reference_normal)))))
     if error > tolerance:
-        cmds.warning("Match IK to FK: end residual {:.6g} (reach or solver tolerance).".format(error))
+        cmds.warning("Match Like IK: end residual {:.6g} (reach or solver tolerance).".format(error))
     return {"matched": len(joints), "end_control": controls[-1],
             "end_joint": joints[-1], "end_affect": joints[-1], "end_distance": error,
             "solver_end_distance": (solved[-1] - goal).length(),
