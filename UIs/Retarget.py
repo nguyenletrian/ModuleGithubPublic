@@ -2443,9 +2443,13 @@ class RetargetCard(QtWidgets.QFrame):
             self.widgets[key] = (kind, widget)
             return
 
-        caption = QtWidgets.QLabel(label)
-        caption.setWordWrap(True)
-        parent.addWidget(caption)
+        compact_scale_field = self.kind == "Scale" and key in (
+            "source_role", "old_low", "old_high",
+            "target_role", "new_low", "new_high")
+        if not compact_scale_field:
+            caption = QtWidgets.QLabel(label)
+            caption.setWordWrap(True)
+            parent.addWidget(caption)
         if kind == "script":
             widget = QtWidgets.QPlainTextEdit()
             widget.setPlainText(str(value or ""))
@@ -2480,6 +2484,8 @@ class RetargetCard(QtWidgets.QFrame):
             widget = QtWidgets.QLineEdit(str(value or ""))
             widget.setMinimumWidth(0)
             widget.textChanged.connect(_queue_save)
+        if compact_scale_field:
+            widget.setToolTip(label)
         widget.setSizePolicy(QtWidgets.QSizePolicy.Expanding,
                              QtWidgets.QSizePolicy.Fixed)
         row.addWidget(widget, 1)
