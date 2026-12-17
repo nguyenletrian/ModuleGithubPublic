@@ -249,7 +249,7 @@ def Run(settings, context):
                    for (a, b), (src, dst) in zip(opposite, pairs)]
         if any(a or b for a, b in changed):
             if not all(a and b for a, b in changed):
-                raise ValueError("Match rotate IK: Mirror requires side names on every control and joint.")
+                raise ValueError("Match rotate IK: Mirror requires side names on every Source and Affect object.")
             from_ns = _namespace(data["from_role"], context)
             to_ns = _namespace(data["to_role"], context)
             chains.append([(rt.resolve(from_ns, a), rt.resolve(to_ns, b))
@@ -259,7 +259,7 @@ def Run(settings, context):
         _validate_chain(chain)
         targets = {dst for _, dst in chain}
         if targets & used:
-            raise ValueError("Match rotate IK: mirrored chain overlaps the original joints.")
+            raise ValueError("Match rotate IK: mirrored chain overlaps the original Affect objects.")
         used.update(targets)
     results = [_run_chain(chain) for chain in chains]
     if context.get("pairs") and context.get("bind"):
@@ -281,8 +281,8 @@ def _validate_chain(pairs):
     if len(set(controls)) != len(controls) or len(set(joints)) != len(joints) or set(controls) & set(joints):
         raise ValueError("Match rotate IK: repeated or overlapping chain objects.")
     for i, joint in enumerate(joints):
-        if cmds.nodeType(joint) != "joint":
-            raise ValueError("Match rotate IK Affect must be a joint: " + joint)
+        if cmds.nodeType(joint) not in ("joint", "transform"):
+            raise ValueError("Match rotate IK Affect must be a joint or FK control transform: " + joint)
         if i and not joint.startswith(joints[i - 1] + "|"):
             raise ValueError("Match rotate IK Affect must follow one hierarchy, root to end.")
         for axis in "XYZ":
@@ -298,7 +298,7 @@ def _run_chain(pairs):
     initial = [_position(node) for node in joints]
     lengths = [(b - a).length() for a, b in zip(initial, initial[1:])]
     if min(lengths) <= _EPS:
-        raise ValueError("Match rotate IK: coincident consecutive joints.")
+        raise ValueError("Match rotate IK: coincident consecutive Affect objects.")
     original_bases = [_world_axes(joint) for joint in joints]
     control_bases = [_world_axes(control) for control in controls]
     bases = [_axis_mapping(src, dst)[2]
@@ -347,7 +347,7 @@ def _run_chain(pairs):
     if error > tolerance:
         cmds.warning("Match rotate IK: end residual {:.6g} (reach or solver tolerance).".format(error))
     return {"matched": len(joints), "end_control": controls[-1],
-            "end_joint": joints[-1], "end_distance": error,
+            "end_joint": joints[-1], "end_affect": joints[-1], "end_distance": error,
             "solver_end_distance": (solved[-1] - goal).length(),
             "plane_mode": "control_plane" if control_defined else "original_joint_plane_fallback",
             "plane_normal": tuple(normal), "plane_angle_degrees": plane_angle,
