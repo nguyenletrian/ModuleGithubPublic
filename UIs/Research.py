@@ -2281,6 +2281,7 @@ def _BuildResearchWidget():
     filterRow = QtWidgets.QHBoxLayout()
     filterRow.addWidget(UI["typeFilter"], 1)
     UI["activeOnly"] = QtWidgets.QCheckBox("Visible + Enabled")
+    UI["activeOnly"].setChecked(True)
     UI["activeOnly"].setToolTip("Show widgets that are visible and enabled in Qt. Uncheck to inspect inactive widgets.")
     filterRow.addWidget(UI["activeOnly"])
     leftLayout.addLayout(filterRow)
