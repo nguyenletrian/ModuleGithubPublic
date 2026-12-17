@@ -95,6 +95,15 @@ def following_labels(widget):
     return results
 
 
+def row_labels(widget):
+    """Text labels belonging to the same direct widget parent."""
+    parent = widget.parentWidget()
+    if parent is None:
+        return []
+    return [child for child in parent.children()
+            if isinstance(child, QtWidgets.QLabel) and child.text().strip()]
+
+
 def tab_indices(widget, title):
     """Find tabs by their label (or tooltip for an untitled tab), not index."""
     if not isinstance(widget, (QtWidgets.QTabBar, QtWidgets.QTabWidget)):
@@ -186,16 +195,17 @@ def scope_widgets(root):
                      if w.window() == root.window()]
 
 
-def locate(window_title, target_type, target_show="", previous_type="", previous_show="",
-           target_name="", optional=False, anchor_side="previous"):
-    """Return None only for a missing window or widget when optional=True."""
-    if anchor_side not in ("previous", "following"):
+def find_candidates(window_title, target_type, target_show="", previous_type="", previous_show="",
+                    target_name="", optional=False, anchor_side="previous",
+                    target_class="", parent_class="", visible_only=False):
+    """Return matching widgets in Qt hierarchy order without performing actions."""
+    if anchor_side not in ("previous", "following", "row"):
         raise ValueError("Unknown anchor side: {!r}".format(anchor_side))
-    if anchor_side == "following" and (not previous_show or target_name):
-        raise ValueError("A following-label locator requires a label and no objectName.")
+    if anchor_side in ("following", "row") and (not previous_show or target_name):
+        raise ValueError("A label locator requires a label and no objectName.")
     root = window_scope(window_title, optional=optional)
     if root is None:
-        return None
+        return []
     widgets = scope_widgets(root)
     candidates = []
     for widget in widgets:
@@ -205,6 +215,14 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
                 if not isinstance(widget, getattr(QtWidgets, target_type)):
                     continue
             elif widget_kind(widget) != target_type:
+                continue
+            if target_class and widget.metaObject().className() != target_class:
+                continue
+            if parent_class:
+                parent = widget.parentWidget()
+                if parent is None or parent.metaObject().className() != parent_class:
+                    continue
+            if visible_only and not widget.isVisible():
                 continue
             if target_name:
                 if widget.objectName() != target_name:
@@ -219,16 +237,37 @@ def locate(window_title, target_type, target_show="", previous_type="", previous
                 elif not matches_show(widget, target_show):
                     continue
                 if previous_type or previous_show:
-                    anchors = following_labels(widget) if anchor_side == "following" else preceding(widget)
+                    anchors = {"following": following_labels, "row": row_labels,
+                               "previous": preceding}[anchor_side](widget)
                     if not any((not previous_type or widget_kind(prev) == previous_type) and
                                matches_show(prev, previous_show)
                                for prev in anchors):
                         continue
             candidates.append(widget)
-        except (RuntimeError, TypeError):
+        except (RuntimeError, ReferenceError, TypeError, AttributeError):
             continue
+    return candidates
+
+
+def locate(window_title, target_type, target_show="", previous_type="", previous_show="",
+           target_name="", optional=False, anchor_side="previous", target_class="",
+           parent_class="", visible_only=False, match_index=None, match_count=None):
+    """Resolve a unique widget or an explicitly indexed, count-guarded match."""
+    if match_index is not None or match_count is not None:
+        if (type(match_index) is not int or type(match_count) is not int or
+                not 0 <= match_index < match_count):
+            raise ValueError("Indexed locator requires a valid match_index and match_count.")
+    candidates = find_candidates(
+        window_title, target_type, target_show, previous_type, previous_show,
+        target_name=target_name, optional=optional, anchor_side=anchor_side,
+        target_class=target_class, parent_class=parent_class, visible_only=visible_only)
     if not candidates and optional:
         return None
+    if match_index is not None:
+        if len(candidates) != match_count:
+            raise RuntimeError("Indexed UI locator found {} candidates; expected {}. "
+                               "Re-select the widget in Research.".format(len(candidates), match_count))
+        return candidates[match_index]
     if len(candidates) != 1:
         raise RuntimeError(
             "UI locator found {} candidates; expected exactly one | window={!r}, "
@@ -557,7 +596,8 @@ def click_with_confirmation(widget, confirm_window, confirm_button, confirm_time
 def interact(window_title, target_type, target_show="", previous_type="", previous_show="",
              action="Read", value=None, target_name="", optional=False,
              confirm_window="", confirm_button="", confirm_timeout_ms=1500,
-             anchor_side="previous"):
+             anchor_side="previous", target_class="", parent_class="", visible_only=False,
+             match_index=None, match_count=None):
     """Find exactly one widget and perform an action.
 
     Supported: Read, Click, Fill (legacy), Check, Uncheck, Select, Set Value, Browse File.
@@ -569,7 +609,9 @@ def interact(window_title, target_type, target_show="", previous_type="", previo
         if action != "click" or not (confirm_window and confirm_button):
             raise ValueError("Confirm Dialog requires Click and both window/button names")
     widget = locate(window_title, target_type, target_show, previous_type, previous_show,
-                    target_name=target_name, optional=optional, anchor_side=anchor_side)
+                    target_name=target_name, optional=optional, anchor_side=anchor_side,
+                    target_class=target_class, parent_class=parent_class, visible_only=visible_only,
+                    match_index=match_index, match_count=match_count)
     if widget is None:
         return None
     if confirm_window:

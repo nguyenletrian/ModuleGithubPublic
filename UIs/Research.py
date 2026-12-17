@@ -1224,6 +1224,73 @@ def StableGeneratorAnchor(widget, previous, allow_following=False):
     return None
 
 
+def IconGeneratorLocator(widget, previous, target_show):
+    """Build and verify a precise locator for an icon even if several match."""
+    helper = _LoadResearchHelper()
+    scope = UI.get("scopeTitle") or widget.window().windowTitle()
+    parent = widget.parentWidget()
+    options = {"target_class": widget.metaObject().className()}
+    if parent is not None:
+        options["parent_class"] = parent.metaObject().className()
+    anchors = []
+    for side, finder in (("following", helper.following_labels),
+                         ("row", helper.row_labels), ("previous", helper.preceding)):
+        try:
+            anchors.extend((side, label) for label in finder(widget))
+        except (RuntimeError, ReferenceError, TypeError, AttributeError):
+            continue
+    if previous is not None:
+        anchors.append(("previous", previous))
+
+    requests = []
+    for side, anchor in anchors:
+        if not isinstance(anchor, (QtWidgets.QLabel, QtWidgets.QAbstractButton)):
+            continue
+        show = helper.widget_show(anchor)
+        if show:
+            requests.append((WidgetKind(anchor), show, side, ""))
+    # A tooltip can also provide a name when no adjacent label is available.
+    if target_show:
+        requests.append(("", "", "previous", target_show))
+    # Last resort: exact widget/parent classes in the selected scope.
+    if parent is not None:
+        requests.append(("", "", "previous", ""))
+
+    fallback = None
+    for anchor_type, show, side, target_text in dict.fromkeys(requests):
+        args = (scope, WidgetKind(widget), target_text, anchor_type, show)
+        try:
+            found = helper.find_candidates(*args, anchor_side=side, **options)
+        except (RuntimeError, ReferenceError, TypeError, AttributeError, ValueError):
+            continue
+        if widget not in found:
+            continue
+        selected_options = dict(options)
+        if len(found) > 1 and widget.isVisible():
+            try:
+                visible = helper.find_candidates(*args, anchor_side=side, visible_only=True, **options)
+                if widget in visible and len(visible) < len(found):
+                    found = visible
+                    selected_options["visible_only"] = True
+            except (RuntimeError, ReferenceError, TypeError, AttributeError, ValueError):
+                pass
+        result = (anchor_type, show, side, target_text, selected_options)
+        if len(found) == 1:
+            return result
+        # Use an explicit occurrence, never silently select the first match.
+        selected_options.update(match_index=found.index(widget), match_count=len(found))
+        # Prefer a semantic label over an unlabelled class-only fallback.
+        rank = (not bool(show or target_text), len(found))
+        if fallback is None or rank < fallback[0]:
+            fallback = (rank, result)
+    if fallback is not None:
+        return fallback[1]
+    print("Research icon locator: scope={!r}, class={!r}, parent={!r}, labels={!r}".format(
+        scope, options["target_class"], options.get("parent_class", ""),
+        [show for _, show, _, _ in requests if show][:8]))
+    return None
+
+
 def GeneratorActionValue(widget):
     """Default to the selected value, not an example or a mutable locator."""
     if isinstance(widget, QtWidgets.QComboBox):
@@ -1250,7 +1317,7 @@ def GeneratorActionValue(widget):
 
 def _SetGeneratorAnchorSide(side):
     UI["genAnchorSide"] = side
-    prefix = "Following" if side == "following" else "Previous"
+    prefix = {"following": "Following", "row": "Row Label"}.get(side, "Previous")
     for key, suffix in (("genPrevTypeLabel", "Type"), ("genPrevShowLabel", "Show")):
         if UI.get(key) is not None:
             UI[key].setText(prefix + " " + suffix)
@@ -1265,6 +1332,8 @@ def UpdateGeneratorFromSelection(*args):
     for key in fields:
         UI[key].clear()
     _SetGeneratorAnchorSide("previous")
+    UI["genLocatorOptions"] = {}
+    UI["genLocatorSignature"] = None
     UI["genValue"].clear()
     UI["genOptional"].setChecked(False)
     UI["genConfirm"].setChecked(False)
@@ -1296,22 +1365,35 @@ def UpdateGeneratorFromSelection(*args):
         if isinstance(target, QtWidgets.QLineEdit) and target.echoMode() != QtWidgets.QLineEdit.Normal:
             target_show = target.placeholderText()
         icon_button = isinstance(target, QtWidgets.QAbstractButton) and not target.text().strip()
-        if target_type in _MUTABLE_GENERATOR_TYPES or (icon_button and not target_name):
+        if icon_button and not target_name:
+            try:
+                locator = IconGeneratorLocator(target, previous, target_show)
+            except (OSError, ImportError, AttributeError, RuntimeError, TypeError, ValueError) as error:
+                locator = None
+                cmds.warning("Research: icon locator error: {}".format(error))
+            if locator is not None:
+                previous_type, previous_show, side, target_show, options = locator
+                _SetGeneratorAnchorSide(side)
+                UI["genLocatorOptions"] = options
+                if "match_index" in options:
+                    print("Research: selected match {} / {} for {}.".format(
+                        options["match_index"] + 1, options["match_count"], options["target_class"]))
+            else:
+                previous_type, previous_show = "", ""
+                if not target_show:
+                    cmds.warning("Research: icon could not be matched in the selected window/dock.")
+        elif target_type in _MUTABLE_GENERATOR_TYPES:
             if target_name:
                 target_show = ""
             else:
                 try:
-                    anchor = StableGeneratorAnchor(target, previous, allow_following=icon_button)
+                    anchor = StableGeneratorAnchor(target, previous)
                 except (OSError, ImportError, AttributeError, RuntimeError, TypeError, ValueError):
                     anchor = None
                 if anchor is not None:
                     previous_type, previous_show, side = anchor
                     _SetGeneratorAnchorSide(side)
                     target_show = ""
-                elif icon_button:
-                    previous_type, previous_show = "", ""
-                    if not target_show:
-                        cmds.warning("Research: icon has no unique name or adjacent label.")
                 else:
                     cmds.warning("Research: no unique stable locator; Target Show may change.")
         UI["genPrevType"].setText(previous_type)
@@ -1319,6 +1401,10 @@ def UpdateGeneratorFromSelection(*args):
         UI["genTargetType"].setText(target_type)
         UI["genTargetShow"].setText(target_show)
         UI["genTargetName"].setText(target_name)
+        if UI.get("genLocatorOptions"):
+            UI["genLocatorSignature"] = (previous_type, previous_show, target_type, target_show,
+                                         target_name, UI.get("genAnchorSide"), UI.get("scopeTitle") or
+                                         target.window().windowTitle())
         action, value = GeneratorActionValue(target)
         UI["genMode"].setCurrentText("Get Action")
         UI["genAction"].setCurrentText(action)
@@ -1360,6 +1446,7 @@ def InstallScriptHelper(script_path):
                 "472dfdcc954b8e131c0b4aa41010ab1f38113345",  # Confirm Dialog
                 "507aff333ce77ce31649a73cd54a2a5b86ea0f06",  # Pre-workspace-control helper
                 "6cdab2e598102a6ce996579a6202aa072f7d642e",  # Workspace control helper
+                "5cc42f52a0f2decfcdb6418962766e68aeaa9501",  # Following-label icon helper
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -1379,7 +1466,8 @@ try:
 except RuntimeError as error:
     # A zero-candidate or multi-candidate result needs a safer Qt fallback.
     if (_research_find.get('target_name') or
-            _research_find.get('anchor_side') == 'following' or
+            _research_find.get('anchor_side') in ('following', 'row') or
+            _research_find.get('target_class') or 'match_index' in _research_find or
             'candidate' not in str(error).lower()):
         raise
     _result_error = str(error)
@@ -1566,7 +1654,13 @@ def GenerateUICode(*args):
         cmds.warning("Get Code: select a UI with Window and Target Type first.")
         return
 
-    if not targetName and not targetShow and not prevShow:
+    options = UI.get("genLocatorOptions") or {}
+    side = UI.get("genAnchorSide", "previous")
+    if options and UI.get("genLocatorSignature") != (
+            prevType, prevShow, targetType, targetShow, targetName, side, windowTitle):
+        cmds.warning("Get Code: icon locator fields changed; re-select its widget first.")
+        return
+    if not targetName and not targetShow and not prevShow and not options:
         cmds.warning("Get Code: enter Object Name, Target Show or Previous Show.")
         return
 
@@ -1589,8 +1683,10 @@ def GenerateUICode(*args):
     ]
     if targetName:
         params.append("    target_name={!r},".format(targetName))
-    elif UI.get("genAnchorSide") == "following" and prevShow:
-        params.append("    anchor_side='following',")
+    elif side in ("following", "row") and prevShow:
+        params.append("    anchor_side={!r},".format(side))
+    for key, value in options.items():
+        params.append("    {}={!r},".format(key, value))
     if UI["genOptional"].isChecked() and not (method == "interact" and action == "Double Click"):
         params.append("    optional=True,")
     if method == "interact" and action == "Click" and UI["genConfirm"].isVisible() and UI["genConfirm"].isChecked():
