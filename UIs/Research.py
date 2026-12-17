@@ -536,12 +536,20 @@ def _LoadWorkspaceHierarchy(scope, generation):
         cmds.warning("Research: cannot load dock: {}".format(error))
 
 
+def _ScopeWidgetVisible(widget):
+    """Match the helper visibility rule without loading it for every tree row."""
+    root = UI.get("scopeRoot")
+    if root is not None and UI.get("scopeTitle", "").startswith("workspaceControl:"):
+        return widget == root or (root.isAncestorOf(widget) and widget.isVisibleTo(root))
+    return widget.isVisible()
+
+
 def WidgetState(widget):
-    """Current Qt state using the same visibility/enablement as Click."""
+    """Current Qt state relative to the selected dock, not its active tab."""
     try:
         if widget is None:
             return "Unavailable"
-        if not widget.isVisible():
+        if not _ScopeWidgetVisible(widget):
             return "Hidden"
         if not widget.isEnabled():
             return "Disabled"
@@ -1328,7 +1336,7 @@ def IconGeneratorLocator(widget, previous, target_show):
         if widget not in found:
             continue
         selected_options = dict(options)
-        if len(found) > 1 and widget.isVisible():
+        if len(found) > 1 and _ScopeWidgetVisible(widget):
             try:
                 filters = {"visible_only": True}
                 if widget.isEnabled():
@@ -1514,6 +1522,7 @@ def InstallScriptHelper(script_path):
                 "5cc42f52a0f2decfcdb6418962766e68aeaa9501",  # Following-label icon helper
                 "d1275796e342f71eaaacfba3a52630dde7995b18",  # Guarded occurrence helper
                 "517e61ff2f2dcaa574c601395a5c28f27e0afa96",  # Visibility / enablement helper
+                "89392eeb8de1994b1f200ed4a53b10f571bccb36",  # Close Window helper
             }
             if old_hashes & known_helpers:
                 shutil.copy2(str(source), str(destination))
@@ -2301,7 +2310,7 @@ def _BuildResearchWidget():
     filterRow.addWidget(UI["typeFilter"], 1)
     UI["activeOnly"] = QtWidgets.QCheckBox("Visible + Enabled")
     UI["activeOnly"].setChecked(True)
-    UI["activeOnly"].setToolTip("Show widgets that are visible and enabled in Qt. Uncheck to inspect inactive widgets.")
+    UI["activeOnly"].setToolTip("Show enabled widgets visible within their window or dock. An inactive dock tab is allowed. Uncheck to inspect inactive widgets.")
     filterRow.addWidget(UI["activeOnly"])
     leftLayout.addLayout(filterRow)
 
