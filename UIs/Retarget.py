@@ -488,6 +488,8 @@ def _validate_entries(records):
             label = "Match Transform"
         if kind == "MatchTransform":
             label = "Match Transform (Matrix)"
+        if kind == "MatchChain" and label == "Match rotate IK":
+            label = _module(kind).LABEL
         if kind == "Clean":
             label = "Clean Scene"
         if kind == "RenameFBX" and label == "Rename FBX Names":
