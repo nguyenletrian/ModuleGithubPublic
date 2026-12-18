@@ -128,6 +128,88 @@ def _precise_swing(actual, desired):
     return om.MQuaternion(axis.x, axis.y, axis.z, 0.0)
 
 
+def _solve_linear3(matrix, rhs):
+    """Small pivoted linear solve, in ordinary Python double precision."""
+    rows = [list(row) + [value] for row, value in zip(matrix, rhs)]
+    for i in range(3):
+        pivot = max(range(i, 3), key=lambda j: abs(rows[j][i]))
+        if abs(rows[pivot][i]) < 1e-30:
+            return None
+        rows[i], rows[pivot] = rows[pivot], rows[i]
+        divisor = rows[i][i]
+        rows[i] = [value / divisor for value in rows[i]]
+        for j in range(3):
+            if i != j:
+                factor = rows[j][i]
+                rows[j] = [a - factor*b for a, b in zip(rows[j], rows[i])]
+    return [row[3] for row in rows]
+
+
+def _local_delta(columns, error):
+    """Damped least squares; choose the smallest local Euler correction."""
+    scale = max(col * col for col in columns)
+    if scale <= 1e-30:
+        return None
+    # J J^T is rank deficient for a single fixed-length segment.
+    # Damping keeps the radial null direction stable.
+    vectors = [tuple(col) for col in columns]
+    matrix = [[sum(v[i]*v[j] for v in vectors) +
+               (scale*1e-8 if i == j else 0.0)
+               for j in range(3)] for i in range(3)]
+    dual = _solve_linear3(matrix, tuple(error))
+    if dual is None:
+        return None
+    return [sum(a*b for a,b in zip(col, dual)) for col in vectors]
+
+
+def _refine_local_rotation(joint, child, goal, tolerance):
+    """Correct the actual child position through local rotate channels.
+
+    Bypass world Euler/quaternion conversions for very small corrections,
+    including joints with jointOrient, rotateAxis and parent transforms.
+    No translation, scale, jointOrient or hierarchy edits.
+    """
+    plug = joint + ".rotate"
+    probe = 0.05  # degrees; large enough to measure Maya's real response
+    for _ in range(8):
+        base = list(cmds.getAttr(plug)[0])
+        position = _position(child)
+        error = goal - position
+        if error.length() <= tolerance:
+            return
+        columns = []
+        try:
+            for axis in range(3):
+                plus, minus = list(base), list(base)
+                plus[axis] += probe
+                minus[axis] -= probe
+                cmds.setAttr(plug, *plus, type="double3")
+                p = _position(child)
+                cmds.setAttr(plug, *minus, type="double3")
+                q = _position(child)
+                columns.append((p-q) * (0.5/probe))
+        finally:
+            cmds.setAttr(plug, *base, type="double3")
+        delta = _local_delta(columns, error)
+        if delta is None:
+            return
+        # Backtracking accepts only a measured improvement; never drift
+        # away from the initial axis mapping to chase a radial residual.
+        largest = max(abs(value) for value in delta)
+        if largest > 5.0:
+            delta = [value * (5.0/largest) for value in delta]
+        improved = False
+        for factor in (1.0, 0.5, 0.25, 0.125):
+            candidate = [a + factor*b for a,b in zip(base, delta)]
+            cmds.setAttr(plug, *candidate, type="double3")
+            if (goal - _position(child)).length() < error.length():
+                improved = True
+                break
+        if not improved:
+            cmds.setAttr(plug, *base, type="double3")
+            return
+
+
 def _project(vector, normal):
     return vector - normal * (vector * normal)
 
@@ -359,6 +441,8 @@ def _run_chain(pairs):
                 swing = _precise_swing(actual, desired)
                 basis = [tuple(om.MVector(*v).rotateBy(swing)) for v in _world_axes(joint)]
                 _set_rotation(joint, _quaternion(basis))
+            if (_position(child) - solved[i+1]).length() > tolerance * 0.1:
+                _refine_local_rotation(joint, child, solved[i+1], tolerance * 0.1)
         final = [_position(joint) for joint in joints]
         plane_error = max(abs((p - root) * normal) for p in final)
         length_error = max(abs((b - a).length() - length)
@@ -367,8 +451,10 @@ def _run_chain(pairs):
         solve_error = max((p - q).length() for p, q in zip(final, solved))
         if max(plane_error, length_error, root_error, solve_error) > tolerance:
             worst = max(range(len(final)), key=lambda i: (final[i] - solved[i]).length())
-            raise RuntimeError("Match Like IK: cannot apply IK solution with rotation only: plane {:.8g}, length {:.8g}, root {:.8g}, solve {:.8g}, tolerance {:.8g}, worst {}".format(
-                plane_error, length_error, root_error, solve_error, tolerance, joints[worst]))
+            residuals = ", ".join("{}={:.8g}".format(rt.leaf(node), (p-q).length())
+                                  for node,p,q in zip(joints, final, solved))
+            raise RuntimeError("Match Like IK: cannot apply IK solution with rotation only: plane {:.8g}, length {:.8g}, root {:.8g}, solve {:.8g}, tolerance {:.8g}, worst {} | residuals: {}".format(
+                plane_error, length_error, root_error, solve_error, tolerance, joints[worst], residuals))
     except Exception:
         for joint in joints:
             cmds.setAttr(joint + ".rotate", *saved[joint], type="double3")
