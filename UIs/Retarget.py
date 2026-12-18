@@ -2893,8 +2893,8 @@ class RetargetCard(QtWidgets.QFrame):
             self.match_roles = {}
             namespace_row = QtWidgets.QHBoxLayout()
             namespace_row.setSpacing(6)
-            for key, title in (("from_role", "Control Namespace" if self.kind == "MatchChain" else "Source Namespace"),
-                               ("to_role", "Joint / FK Namespace" if self.kind == "MatchChain" else "Affect Namespace")):
+            for key, title in (("from_role", "Source Namespace"),
+                               ("to_role", "Affect Namespace")):
                 column = QtWidgets.QVBoxLayout()
                 column.setSpacing(3)
                 label = QtWidgets.QLabel(title)
@@ -3086,7 +3086,7 @@ class RetargetCard(QtWidgets.QFrame):
                 title.setToolTip("Read transform from this object" if side == "from"
                                  else "Apply selected transform channels to this object")
                 column.addWidget(title)
-            fields = [(side, ("Control" if side == "from" else "Joint / FK Control") if self.kind == "MatchChain" else side.title())]
+            fields = [(side, ("Source" if side == "from" else "Affect") if self.kind == "MatchChain" else side.title())]
             if vector:
                 fields.append((side + "_child", side.title() + " Child"))
             for key, placeholder in fields:
