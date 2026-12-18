@@ -109,6 +109,25 @@ def _set_rotation(node, quaternion):
         quaternion, cmds.getAttr(node + ".rotateOrder")))
 
 
+def _precise_swing(actual, desired):
+    """Shortest arc without Maya rotateTo's near-parallel angular dead zone."""
+    cross = actual ^ desired
+    sine = cross.length()
+    cosine = max(-1.0, min(1.0, actual * desired))
+    if sine > 1e-15:
+        axis = cross * (1.0 / sine)
+        half = 0.5 * math.atan2(sine, cosine)
+        scale = math.sin(half)
+        return om.MQuaternion(axis.x * scale, axis.y * scale,
+                              axis.z * scale, math.cos(half))
+    if cosine >= 0.0:
+        return om.MQuaternion()
+    # Opposite vectors have no unique shortest axis. Choose a stable one.
+    axes = (om.MVector(1, 0, 0), om.MVector(0, 1, 0), om.MVector(0, 0, 1))
+    axis = (actual ^ min(axes, key=lambda v: abs(v * actual))).normal()
+    return om.MQuaternion(axis.x, axis.y, axis.z, 0.0)
+
+
 def _project(vector, normal):
     return vector - normal * (vector * normal)
 
@@ -261,9 +280,18 @@ def Run(settings, context):
         if targets & used:
             raise ValueError("Match Like IK: mirrored chain overlaps the original Affect objects.")
         used.update(targets)
-    results = [_run_chain(chain) for chain in chains]
-    if context.get("pairs") and context.get("bind"):
-        context["bind"] = rt.capture_bind(context["pairs"], context["source_namespace"], context["target_namespace"])
+    # Mirror is one operation: if either chain fails, restore both sides.
+    saved = {node: cmds.getAttr(node + ".rotate")[0] for chain in chains
+             for _, node in chain}
+    try:
+        results = [_run_chain(chain) for chain in chains]
+        if context.get("pairs") and context.get("bind"):
+            context["bind"] = rt.capture_bind(context["pairs"], context["source_namespace"], context["target_namespace"])
+    except Exception:
+        for chain in chains:
+            for _, node in chain:
+                cmds.setAttr(node + ".rotate", *saved[node], type="double3")
+        raise
     if len(results) == 1:
         return results[0]
     return {"matched": sum(item["matched"] for item in results),
@@ -318,15 +346,17 @@ def _run_chain(pairs):
             if i == len(joints) - 1:
                 break
             child = joints[i+1]
-            for _ in range(6):
+            for _ in range(12):
                 actual = _position(child) - _position(joint)
                 desired = solved[i+1] - _position(joint)
                 if min(actual.length(), desired.length()) <= _EPS:
                     break
-                actual, desired = actual.normal(), desired.normal()
-                if (actual - desired).length() <= _EPS:
+                # Check position-space residual, not an angular threshold
+                # whose physical error varies with the length of the limb.
+                if (actual - desired).length() <= tolerance * 0.1:
                     break
-                swing = actual.rotateTo(desired)
+                actual, desired = actual.normal(), desired.normal()
+                swing = _precise_swing(actual, desired)
                 basis = [tuple(om.MVector(*v).rotateBy(swing)) for v in _world_axes(joint)]
                 _set_rotation(joint, _quaternion(basis))
         final = [_position(joint) for joint in joints]
@@ -336,8 +366,9 @@ def _run_chain(pairs):
         root_error = (final[0] - root).length()
         solve_error = max((p - q).length() for p, q in zip(final, solved))
         if max(plane_error, length_error, root_error, solve_error) > tolerance:
-            raise RuntimeError("Match Like IK: cannot apply IK solution with rotation only: plane {:.8g}, length {:.8g}, root {:.8g}, solve {:.8g}".format(
-                plane_error, length_error, root_error, solve_error))
+            worst = max(range(len(final)), key=lambda i: (final[i] - solved[i]).length())
+            raise RuntimeError("Match Like IK: cannot apply IK solution with rotation only: plane {:.8g}, length {:.8g}, root {:.8g}, solve {:.8g}, tolerance {:.8g}, worst {}".format(
+                plane_error, length_error, root_error, solve_error, tolerance, joints[worst]))
     except Exception:
         for joint in joints:
             cmds.setAttr(joint + ".rotate", *saved[joint], type="double3")
