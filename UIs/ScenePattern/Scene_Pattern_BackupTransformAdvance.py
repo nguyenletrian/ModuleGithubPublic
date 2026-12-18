@@ -75,6 +75,55 @@ def _record_key(record):
             bool(record.get("offset", True)))
 
 
+def _dag_leaf(name):
+    # Maya may return a full DAG path on one export and a short name on another.
+    # Keep namespaces and component indices intact.
+    return name.rsplit("|", 1)[-1]
+
+
+def _alias_key(record):
+    objects, refs, offset = _record_key(record)
+    return (tuple(sorted(_dag_leaf(name) for name in objects)),
+            tuple(sorted(_dag_leaf(name) for name in refs)), offset)
+
+
+def _saved_transforms(source, items):
+    """Prefer exact settings, then an unambiguous object-group backup."""
+    key = _record_key(source)
+    alias = _alias_key(source)
+    exact = [item for item in items if _record_key(item) == key]
+    candidates = exact
+    if not candidates:
+        candidates = [item for item in items if _alias_key(item) == alias]
+    if not candidates:
+        # Reference selection is a restore-time anchor, not the identity of
+        # the saved object matrices. Do not mix absolute/relative or Offset modes.
+        candidates = [item for item in items
+                      if _alias_key(item)[0] == alias[0]
+                      and bool(_alias_key(item)[1]) == bool(alias[1])
+                      and _alias_key(item)[2] == alias[2]]
+    if len(candidates) != 1:
+        reason = "ambiguous backup" if candidates else "no matching backup"
+        raise ValueError("Transform Backup Advance: {} for Objects [{}], Ref [{}], "
+                         "Offset {}. Check the saved backup or Export again from the original scene."
+                         .format(reason, ", ".join(key[0]), ", ".join(key[1]), key[2]))
+    item = candidates[0]
+    saved = item["transforms"]
+    mapped = {}
+    for obj in _objects(source):
+        if obj in saved:
+            mapped[obj] = saved[obj]
+            continue
+        matches = [name for name in saved if _dag_leaf(name) == _dag_leaf(obj)]
+        if len(matches) != 1:
+            raise ValueError("Transform Backup Advance: missing or ambiguous saved matrix for " + obj)
+        mapped[obj] = saved[matches[0]]
+    if _record_key(item) != key:
+        print("[Transform Backup Advance] Using saved Objects group; Ref at Export: {} | Ref at Import: {}"
+              .format(item.get("ref", ""), source.get("ref", "")))
+    return mapped
+
+
 def _legacy_backup_path(record, folder):
     key = [sorted(_objects(record)), record.get("ref", "").strip(), bool(record.get("offset", True))]
     file_id = hashlib.sha1(json.dumps(key, separators=(",", ":")).encode("utf-8")).hexdigest()[:12]
@@ -222,9 +271,9 @@ def BuildBackupTransformAdvance(records, backup_file, operation):
             raise ValueError("Transform Backup Advance: old backup may contain mixed linear units. "
                              "Export again from the original scene before Import.")
         items = payload["items"]
-        by_key = {_record_key(item): item["transforms"] for item in items}
-        # Match by saved settings, not row number, so reordering is safe.
-        pending = [(record, source, by_key[_record_key(source)]) for record, source in sources]
+        # Match saved object matrices, not row number or a mutable Ref path.
+        pending = [(record, source, _saved_transforms(source, items))
+                   for record, source in sources]
     else:
         # Legacy absolute matrices are safe; legacy reference offsets are not.
         if any(source["ref"].strip() and source["offset"] for _, source in sources):
@@ -249,7 +298,8 @@ def ExportPython(data, *args, operation="export"):
     path = _data_path(data)
     records = [_normalize(row) for row in NLTA_General.readJsonFile(path) or []]
     helpers = (_ref_names, _ref_text, _normalize, _import_source, _objects,
-               _record_key, _legacy_backup_path, _ref_member_position, _ref_position,
+               _record_key, _dag_leaf, _alias_key, _saved_transforms,
+               _legacy_backup_path, _ref_member_position, _ref_position,
                _restore_reference, _backup, _target_pairs, _restore, BuildBackupTransformAdvance)
     source = "\n\n".join(inspect.getsource(fn).rstrip() for fn in helpers)
     source = "\n".join("    " + line if line else "" for line in source.splitlines())
